@@ -262,3 +262,46 @@ struct TMUtilControllerErrorTests {
         #expect(error.mayHaveDispatched == true)
     }
 }
+
+@Suite("TMUtilController backup records")
+struct TMUtilControllerRecordTests {
+
+    private func fixtureURL(_ resource: String) throws -> URL {
+        try #require(
+            Bundle.module.url(forResource: resource, withExtension: "plist", subdirectory: "Fixtures"))
+    }
+
+    @Test("T34: reads the destination entries from the preferences file")
+    func readable() async throws {
+        let url = try fixtureURL("timemachine-prefs-destinations")
+        let reading = await TMUtilController(preferencesURL: url).backupRecords()
+        guard case .readable(let records) = reading else {
+            Issue.record("expected .readable, got \(reading)")
+            return
+        }
+        #expect(records.count == 3)
+        #expect(records["22222222-2222-2222-2222-222222222222"]?.result == 22)
+    }
+
+    @Test("T34: a missing preferences file is unreadable")
+    func missingFile() async {
+        let controller = TMUtilController(
+            preferencesURL: URL(fileURLWithPath: "/nonexistent/does-not-exist.plist"))
+        #expect(await controller.backupRecords() == .unreadable)
+    }
+
+    @Test("T34: a file that is not a property list is unreadable")
+    func garbage() async throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("escapement-prefs-\(UUID().uuidString).plist")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try Data("not a plist".utf8).write(to: url)
+        #expect(await TMUtilController(preferencesURL: url).backupRecords() == .unreadable)
+    }
+
+    @Test("T34: a property list without a Destinations array is unreadable")
+    func noDestinationsArray() async throws {
+        let url = try fixtureURL("timemachine-prefs-auto-on")
+        #expect(await TMUtilController(preferencesURL: url).backupRecords() == .unreadable)
+    }
+}

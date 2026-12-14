@@ -72,8 +72,50 @@ In the throttled case above, `tmutil` exited **0** while backupd refused the
 work. The command is fire-and-forget: it dispatches a request and returns.
 
 Escapement must never treat exit 0 as "the backup succeeded". Outcome is
-determined by observing `tmutil status` and, where richer detail is wanted,
-the unified log subsystem `com.apple.TimeMachine`.
+determined by observing `tmutil status` and, when the agent has Full Disk
+Access, by Time Machine's own record of snapshots (spec 020).
+
+### Reaching `Copying` does not mean the backup finished
+
+Three overnight backups in one user's history reached `Copying`, one to 81%,
+then returned to `Running = 0` and left no snapshot. A status that goes idle
+is not evidence of completion. The phases that follow copying are `Finishing`
+and `ThinningPostBackup`; in one logged backup the snapshot was complete 70
+seconds before the session ended.
+
+### What a backup looks like from outside, measured
+
+Fourteen backups to one network destination on macOS 27.2.1 were sampled once
+a second, `tmutil status` and Time Machine's preferences file together. No
+local-disk destination was measured, and no backup copied for less than 144
+seconds, so nothing below is established for a short local backup.
+
+Every backup reported the same phases in the same order:
+
+    FindingBackupVol -> MountingDiskImage -> HealthCheckFsck ->
+    PreparingSourceVolumes -> FindingChanges -> Copying -> Finishing ->
+    ThinningPostBackup -> (Running = 0)
+
+`Finishing` and `ThinningPostBackup` each appeared once, and only after
+`Copying`. `ThinningPreBackup`, `Thinning` and `DeletingOldBackups` never
+appeared.
+
+The two phases after copying lasted 7 to 50 seconds together: `Finishing` 2 to
+9 seconds, `ThinningPostBackup` 4 to 46. A poll every 5 seconds saw at least
+one of them in all 14 backups, whichever of the five possible offsets it ran
+on. `Finishing` alone was not always caught. The shortest window is only 2
+seconds longer than the poll, so a late tick can miss it, and the agent treats
+a run it did not see past copying as unconfirmed, not as failed.
+
+The new `SnapshotDates` value is stamped as copying ends, 7 to 51 seconds
+before the status goes idle. It reaches the file later than that: between 3
+seconds before the first idle sample and 8 seconds after it, and after idle in
+12 of the 14. A reader that checks the file on the first idle sample therefore
+usually finds the old date. Every new date was later than the time the backup
+was requested, by 161 to 1189 seconds.
+
+No sample of 4339 taken while a backup ran had `Running = 1` without a
+`DestinationID`.
 
 ### `tmutil status` is the status source
 
@@ -103,6 +145,15 @@ Escapement prefers the `tmutil` surface so that it works on a clean install
 with no privacy prompts, and records its own run history rather than mining
 Apple's plist for it. Full Disk Access remains an optional enhancement, never
 a requirement.
+
+With access, the agent reads one thing from the plist: each entry of
+`Destinations` carries `DestinationID`, `SnapshotDates` (ascending dates) and
+`RESULT` (an integer, 0 on a healthy destination). A snapshot dated after a
+run started is proof the run completed. Because the date can reach the file
+up to 8 seconds after the status goes idle, the agent keeps reading for 30
+seconds before it concludes there is no snapshot. A launchd job without access
+is refused the file with "permission denied", and the agent then judges a run
+by whether it saw a phase after copying (spec 020).
 
 ## Process shape
 
@@ -158,6 +209,15 @@ either way, so there's no failure mode where the user learns nothing.
 A run that comes due while the Mac is asleep or shut down fires shortly after
 the agent next runs or the machine wakes, with a short debounce so that waking
 to five overdue destinations does not start five simultaneous backups.
+
+A scheduled time that passes while its destination is blocked, with the Mac
+awake, is recorded in the Activity Log as skipped, with the reason. A time
+that passes during sleep is not recorded; only the newest one is, and only if
+the destination is still blocked after waking (spec 020).
+
+The backup daemon holds its own sleep assertion while it works, and backups
+started by the agent during a dark wake run to completion. Escapement takes no
+power assertion of its own.
 
 Escapement does not schedule wake-from-sleep power events. Doing so requires
 root, and the resulting privileged helper is a poor trade for a utility this

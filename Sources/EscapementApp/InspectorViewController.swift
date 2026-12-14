@@ -10,6 +10,9 @@ final class InspectorViewController: NSViewController {
 
     private let controller: AppController
     private var destination: Destination?
+    /// The shown destination is one Time Machine no longer lists: there is
+    /// nothing to edit, only a schedule to remove.
+    private var isDetached = false
 
     /// The last committed state, against which unsaved changes are measured.
     private var baseline: (recurrence: Recurrence?, enabled: Bool) = (nil, false)
@@ -19,6 +22,10 @@ final class InspectorViewController: NSViewController {
     private let kindLabel = NSTextField(labelWithString: "")
     private let enabledSwitch = NSSwitch()
     private let enabledLabel = NSTextField(labelWithString: "Enabled")
+    private let enabledStack = NSStackView()
+    private let detachedLabel = NSTextField(
+        wrappingLabelWithString: "This destination is no longer set up in Time Machine, "
+            + "so its schedule does not run.")
     private let editor = ScheduleEditorView()
     private let applyButton = NSButton(title: "Apply", target: nil, action: nil)
     private let cancelButton = NSButton(title: "Cancel", target: nil, action: nil)
@@ -54,7 +61,7 @@ final class InspectorViewController: NSViewController {
         nameStack.alignment = .leading
         nameStack.spacing = 1
 
-        let enabledStack = NSStackView(views: [enabledLabel, enabledSwitch])
+        [enabledLabel, enabledSwitch].forEach { enabledStack.addArrangedSubview($0) }
         enabledStack.spacing = 6
 
         let header = NSStackView(views: [iconView, nameStack, NSView(), enabledStack])
@@ -86,7 +93,8 @@ final class InspectorViewController: NSViewController {
         editingStack.alignment = .leading
         editingStack.spacing = 14
         editingStack.translatesAutoresizingMaskIntoConstraints = false
-        [header, separator, editor, NSView(), buttons].forEach {
+        detachedLabel.font = .systemFont(ofSize: 12)
+        [header, separator, detachedLabel, editor, NSView(), buttons].forEach {
             editingStack.addArrangedSubview($0)
         }
         editingStack.setHuggingPriority(.defaultLow, for: .horizontal)
@@ -110,6 +118,7 @@ final class InspectorViewController: NSViewController {
             header.widthAnchor.constraint(equalTo: editingStack.widthAnchor),
             separator.widthAnchor.constraint(equalTo: editingStack.widthAnchor),
             buttons.widthAnchor.constraint(equalTo: editingStack.widthAnchor),
+            detachedLabel.widthAnchor.constraint(equalTo: editingStack.widthAnchor),
 
             placeholder.centerXAnchor.constraint(equalTo: view.centerXAnchor),
             placeholder.centerYAnchor.constraint(equalTo: view.centerYAnchor),
@@ -119,8 +128,9 @@ final class InspectorViewController: NSViewController {
     // MARK: - Selection
 
     /// Seeds the inspector for a destination (or clears it for none).
-    func showDestination(_ destination: Destination?) {
+    func showDestination(_ destination: Destination?, isDetached: Bool = false) {
         self.destination = destination
+        self.isDetached = isDetached
         guard let destination else {
             editingStack.isHidden = true
             placeholder.isHidden = false
@@ -131,7 +141,18 @@ final class InspectorViewController: NSViewController {
 
         iconView.image = DestinationIcons.image(for: destination.kind)
         nameLabel.stringValue = destination.name
-        kindLabel.stringValue = destination.kind.displayName
+        kindLabel.stringValue = isDetached ? destination.id : destination.kind.displayName
+
+        detachedLabel.isHidden = !isDetached
+        enabledStack.isHidden = isDetached
+        editor.isHidden = isDetached
+        cancelButton.isHidden = isDetached
+        applyButton.isHidden = isDetached
+        if isDetached {
+            removeButton.isHidden = false
+            updateButtons()  // disables the hidden Apply and Cancel too
+            return
+        }
 
         let schedule = controller.schedule(for: destination.id)
         enabledSwitch.state = (schedule?.isEnabled ?? false) ? .on : .off
@@ -155,7 +176,7 @@ final class InspectorViewController: NSViewController {
     }
 
     var hasUnsavedChanges: Bool {
-        guard destination != nil else { return false }
+        guard destination != nil, !isDetached else { return false }
         return current.recurrence != baseline.recurrence || current.enabled != baseline.enabled
     }
 
@@ -174,7 +195,8 @@ final class InspectorViewController: NSViewController {
     /// Commits staged edits. Returns false if the editor is invalid.
     @discardableResult
     func commit() -> Bool {
-        guard let destination, let recurrence = editor.currentRecurrence() else { return false }
+        guard let destination, !isDetached, let recurrence = editor.currentRecurrence()
+        else { return false }
         let schedule = DestinationSchedule(
             destinationID: destination.id, recurrence: recurrence,
             isEnabled: enabledSwitch.state == .on, effectiveFrom: Date())
@@ -189,12 +211,15 @@ final class InspectorViewController: NSViewController {
 
     /// Discards staged edits, re-seeding from the stored schedule.
     func revert() {
-        showDestination(destination)
+        showDestination(destination, isDetached: isDetached)
     }
 
     @objc private func remove() {
         guard let destination else { return }
+        // Read first: removing a detached schedule removes its row, and the
+        // list reports the cleared selection before this returns.
+        let wasDetached = isDetached
         controller.removeSchedule(destinationID: destination.id)
-        showDestination(destination)
+        showDestination(wasDetached ? nil : destination)
     }
 }

@@ -205,3 +205,96 @@ struct HistoryStoreTests {
         #expect(runs[0].trigger == .scheduled)
     }
 }
+
+@Suite("History store: unconfirmed runs")
+struct UnconfirmedHistoryTests {
+
+    /// Loads the runs, given oldest first as `(outcome, startedAt)`, and returns
+    /// the reference date. Each run finishes 60 s after it starts.
+    private func reference(_ outcomes: [BackupRun.Outcome]) throws -> Double? {
+        let tmp = TempDir()
+        let store = HistoryStore(url: tmp.file("history.json"))
+        for (index, outcome) in outcomes.enumerated() {
+            let startedAt = Date(timeIntervalSince1970: Double(index + 1) * 1000)
+            try store.append(
+                BackupRun(
+                    destinationID: "A", trigger: .scheduled, startedAt: startedAt,
+                    finishedAt: startedAt.addingTimeInterval(60), outcome: outcome))
+        }
+        return try store.lastCompletedRuns()["A"]?.timeIntervalSince1970
+    }
+
+    @Test("T30: one unconfirmed run is not a reference")
+    func oneUnconfirmed() throws {
+        #expect(try reference([.unconfirmed]) == nil)
+    }
+
+    @Test("T30: the second unconfirmed run in a row is a reference, and the count restarts")
+    func pairOfUnconfirmed() throws {
+        #expect(try reference([.unconfirmed, .unconfirmed]) == 2060)
+        #expect(try reference([.unconfirmed, .unconfirmed, .unconfirmed]) == 2060)
+        #expect(try reference([.unconfirmed, .unconfirmed, .unconfirmed, .unconfirmed]) == 4060)
+    }
+
+    @Test("T30: skipped and running records do not break the pair")
+    func skippedAndRunningIgnored() throws {
+        #expect(
+            try reference([.unconfirmed, .skipped(reason: nil), .running, .unconfirmed]) == 4060)
+    }
+
+    @Test("T30: a completed, failed or cancelled run restarts the count")
+    func otherOutcomesRestartTheCount() throws {
+        #expect(try reference([.unconfirmed, .completed]) == 2060)
+        #expect(try reference([.completed, .unconfirmed]) == 1060)
+        #expect(try reference([.unconfirmed, .failed(reason: nil), .unconfirmed]) == nil)
+        #expect(try reference([.unconfirmed, .cancelled, .unconfirmed]) == nil)
+        #expect(try reference([.unconfirmed, .completed, .unconfirmed]) == 2060)
+    }
+
+    @Test("T30: the walk follows startedAt, not the order in the file")
+    func walkFollowsStartedAt() throws {
+        /// Appends in the order given; `startedAt` is in seconds, finish 60 s on.
+        func reference(_ runs: [(Double, BackupRun.Outcome)]) throws -> Double? {
+            let tmp = TempDir()
+            let store = HistoryStore(url: tmp.file("history.json"))
+            for (seconds, outcome) in runs {
+                let startedAt = Date(timeIntervalSince1970: seconds)
+                try store.append(
+                    BackupRun(
+                        destinationID: "A", trigger: .scheduled, startedAt: startedAt,
+                        finishedAt: startedAt.addingTimeInterval(60), outcome: outcome))
+            }
+            return try store.lastCompletedRuns()["A"]?.timeIntervalSince1970
+        }
+
+        #expect(try reference([(2000, .unconfirmed), (1000, .unconfirmed)]) == 2060)
+        // By time the failure separates the pair; in the file they are adjacent.
+        #expect(
+            try reference([
+                (3000, .unconfirmed), (1000, .unconfirmed), (2000, .failed(reason: nil)),
+            ]) == nil)
+    }
+
+    @Test("T31: an unconfirmed run counts as an attempt")
+    func countsAsAttempt() throws {
+        let tmp = TempDir()
+        let store = HistoryStore(url: tmp.file("history.json"))
+        try store.append(
+            BackupRun(
+                destinationID: "A", trigger: .scheduled,
+                startedAt: Date(timeIntervalSince1970: 100), outcome: .unconfirmed))
+        #expect(try store.mostRecentAttempts()["A"]?.timeIntervalSince1970 == 100)
+    }
+
+    @Test("T34: a history containing an unconfirmed run round-trips")
+    func unconfirmedRoundTrips() throws {
+        let tmp = TempDir()
+        let store = HistoryStore(url: tmp.file("history.json"))
+        let run = BackupRun(
+            destinationID: "A", trigger: .scheduled,
+            startedAt: Date(timeIntervalSince1970: 100),
+            finishedAt: Date(timeIntervalSince1970: 200), outcome: .unconfirmed)
+        try store.append(run)
+        #expect(try store.load() == [run])
+    }
+}

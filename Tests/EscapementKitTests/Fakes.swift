@@ -10,6 +10,17 @@ actor FakeTimeMachine: TimeMachineControlling {
     var currentDestinations: [Destination] = []
     var currentAutomaticState: AutomaticBackupState = .manual
 
+    /// What `backupRecords` reports. Unreadable by default, which is the
+    /// no-Full-Disk-Access agent.
+    var currentRecords: BackupRecordReading = .unreadable
+    /// When set, `destinations()` throws it.
+    var destinationsFailure: (any Error)?
+    private(set) var destinationFetches = 0
+    private(set) var recordReads = 0
+    /// When set, `destinations()` changes the activity to this, as if a backup
+    /// began while the list was being fetched.
+    var activityAfterDestinations: BackupActivity?
+
     private(set) var startCalls: [String] = []
     private(set) var stopCalls = 0
 
@@ -26,7 +37,32 @@ actor FakeTimeMachine: TimeMachineControlling {
     func setStartFailure(_ error: (any Error)?) { startFailure = error }
     func setAutoBecomeRunning(_ value: Bool) { autoBecomeRunning = value }
 
-    func destinations() async throws -> [Destination] { currentDestinations }
+    func setActivityAfterDestinations(_ activity: BackupActivity) {
+        activityAfterDestinations = activity
+    }
+    func setRecords(_ reading: BackupRecordReading) { currentRecords = reading }
+    func setDestinationsFailure(_ error: (any Error)?) { destinationsFailure = error }
+
+    /// Adds a destination to the list, if it is not already there.
+    func list(_ id: String) {
+        guard !currentDestinations.contains(where: { $0.id == id }) else { return }
+        currentDestinations.append(
+            Destination(id: id, name: id, kind: .local, isLastUsed: false))
+    }
+
+    /// Removes a destination from the list.
+    func unlist(_ id: String) { currentDestinations.removeAll { $0.id == id } }
+
+    func destinations() async throws -> [Destination] {
+        destinationFetches += 1
+        if let activityAfterDestinations { currentActivity = activityAfterDestinations }
+        if let destinationsFailure { throw destinationsFailure }
+        return currentDestinations
+    }
+    func backupRecords() async -> BackupRecordReading {
+        recordReads += 1
+        return currentRecords
+    }
     func activity() async throws -> BackupActivity { currentActivity }
     func automaticBackupState() async -> AutomaticBackupState { currentAutomaticState }
 

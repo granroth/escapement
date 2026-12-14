@@ -31,9 +31,12 @@ warning rather than a guard — it doesn't disable the editor or stop the agent.
 Neither. Starting and stopping a backup needs no elevated privileges, so there's
 no helper tool, no root daemon, and no authorization prompt.
 
-Full Disk Access is optional. It buys one thing: reading Time Machine's
-preferences to confirm whether Apple's scheduler is on. Escapement offers it
-once, on first run, and works fine if you decline.
+Full Disk Access is optional. It buys two things, both from reading Time
+Machine's preferences: a warning when Apple's scheduler is on, and backup
+results taken from Time Machine's own record. Without it, Escapement estimates
+each result from what it watched the backup do, and a backup it couldn't
+confirm reads "Ended, not confirmed". Escapement offers access once, on first
+run, and schedules backups the same way if you decline.
 [More on that →](../docs/#full-disk-access-optional)
 
 ## Can it damage my backups?
@@ -79,7 +82,8 @@ backup — that needs root and a privileged helper.
 ## What happens if a backup runs long and blocks another destination?
 
 Time Machine only runs one backup at a time, so the second destination waits.
-It isn't skipped invisibly: Escapement records it once and shows what it's
+It isn't skipped invisibly: each scheduled time it misses gets a "Skipped"
+entry in the Activity Log with the reason, and the menu bar shows what it's
 waiting on. When the slot frees, whichever destination has waited longest goes
 first.
 

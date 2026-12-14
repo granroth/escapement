@@ -51,6 +51,18 @@ public struct TMUtilController: TimeMachineControlling {
         return try TimeMachineOutputParser.activity(fromStatusOutput: output)
     }
 
+    public func backupRecords() async -> BackupRecordReading {
+        // Like `automaticBackupState`, this needs Full Disk Access, so failing
+        // to read is an ordinary answer rather than an error.
+        guard let data = try? Data(contentsOf: preferencesURL),
+            let records = try? TimeMachineOutputParser.destinationRecords(
+                fromPreferencesPlist: data)
+        else {
+            return .unreadable
+        }
+        return .readable(records)
+    }
+
     public func startBackup(destinationID: String) async throws {
         // Plain start, never `--auto`: `--auto` submits to backupd's
         // elapsed-time throttle and would silently discard a cadence tighter

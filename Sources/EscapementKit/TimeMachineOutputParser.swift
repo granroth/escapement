@@ -10,6 +10,7 @@ public enum TimeMachineOutputParser {
     public enum ParseError: Error, Sendable {
         case notAPropertyList
         case noStatusDictionary
+        case noDestinations
     }
 
     // MARK: - Destinations
@@ -35,6 +36,31 @@ public enum TimeMachineOutputParser {
             let isLastUsed = (entry["LastDestination"] as? NSNumber)?.boolValue ?? false
             return Destination(id: id, name: name, kind: kind, isLastUsed: isLastUsed)
         }
+    }
+
+    // MARK: - Preferences
+
+    /// Parses the destination entries of Time Machine's preferences plist,
+    /// keyed by destination id. An entry without a `DestinationID` is left
+    /// out: nothing could be matched to it.
+    public static func destinationRecords(
+        fromPreferencesPlist data: Data
+    ) throws -> [String: DestinationRecord] {
+        guard let root = try propertyList(from: data) as? [String: Any] else {
+            throw ParseError.notAPropertyList
+        }
+        guard let entries = root["Destinations"] as? [[String: Any]] else {
+            throw ParseError.noDestinations
+        }
+
+        var records: [String: DestinationRecord] = [:]
+        for entry in entries {
+            guard let id = entry["DestinationID"] as? String else { continue }
+            records[id] = DestinationRecord(
+                latestSnapshot: (entry["SnapshotDates"] as? [Date])?.max(),
+                result: (entry["RESULT"] as? NSNumber)?.intValue)
+        }
+        return records
     }
 
     // MARK: - Status

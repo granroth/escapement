@@ -245,3 +245,50 @@ struct StatusParsingTests {
         }
     }
 }
+
+@Suite("Post-copy phases")
+struct PostCopyPhaseTests {
+
+    @Test("T34: post-backup thinning is its own phase, after the copy")
+    func postBackupThinning() {
+        let phase = BackupActivity.Phase(rawValue: "ThinningPostBackup")
+        #expect(phase == .postBackupThinning)
+        #expect(phase.displayName == "Cleaning up")
+        #expect(phase.isAfterCopy)
+    }
+
+    @Test("T34: Finishing is after the copy")
+    func finishing() {
+        #expect(BackupActivity.Phase(rawValue: "Finishing").isAfterCopy)
+    }
+
+    @Test(
+        "T34: copying and the other thinning phases are not after the copy",
+        arguments: ["Copying", "ThinningPreBackup", "Thinning", "DeletingOldBackups"])
+    func notAfterCopy(raw: String) {
+        let phase = BackupActivity.Phase(rawValue: raw)
+        #expect(phase != .postBackupThinning)
+        #expect(!phase.isAfterCopy)
+    }
+}
+
+@Suite("Preferences destination parsing")
+struct PreferencesParsingTests {
+
+    @Test("T34: reads each destination's newest snapshot and result, skipping one without an id")
+    func destinationRecords() throws {
+        let records = try TimeMachineOutputParser.destinationRecords(
+            fromPreferencesPlist: try fixture("timemachine-prefs-destinations", "plist"))
+        let iso = ISO8601DateFormatter()
+
+        #expect(
+            records == [
+                "11111111-1111-1111-1111-111111111111": DestinationRecord(
+                    latestSnapshot: iso.date(from: "2026-03-09T10:26:00Z"), result: 0),
+                "22222222-2222-2222-2222-222222222222": DestinationRecord(
+                    latestSnapshot: iso.date(from: "2025-11-02T09:00:00Z"), result: 22),
+                "33333333-3333-3333-3333-333333333333": DestinationRecord(
+                    latestSnapshot: nil, result: nil),
+            ])
+    }
+}

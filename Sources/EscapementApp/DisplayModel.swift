@@ -15,6 +15,9 @@ struct DestinationRow {
     let isBusy: Bool
     let lastRunText: String
     let nextRunText: String
+    /// A schedule whose destination Time Machine no longer lists. The row
+    /// exists so that the schedule can still be seen and removed.
+    let isDetached: Bool
 }
 
 /// Turns the app's raw state into rows. Pure and `@MainActor`-free so it can be
@@ -29,12 +32,13 @@ struct RowBuilder {
 
     func rows(
         destinations: [Destination],
+        hasLoadedDestinations: Bool,
         configuration: Configuration,
         history: [BackupRun],
         activity: BackupActivity,
         now: Date
     ) -> [DestinationRow] {
-        destinations.map { destination in
+        let listed = destinations.map { destination in
             let schedule = configuration.schedule(for: destination.id)
             return DestinationRow(
                 destination: destination,
@@ -47,8 +51,36 @@ struct RowBuilder {
                     for: destination.id, activity: activity),
                 isBusy: isBusy(for: destination.id, activity: activity),
                 lastRunText: lastRunText(for: destination.id, history: history, now: now),
-                nextRunText: nextRunText(schedule, now: now))
+                nextRunText: nextRunText(schedule, now: now),
+                isDetached: false)
         }
+        guard hasLoadedDestinations else { return listed }
+        let listedIDs = Set(destinations.map(\.id))
+        let detached = configuration.schedules
+            .filter { !listedIDs.contains($0.destinationID) }
+            .map { detachedRow($0, history: history, now: now) }
+        return listed + detached
+    }
+
+    /// Takes no activity: a status that names no destination must not make a
+    /// removed one look busy.
+    private func detachedRow(
+        _ schedule: DestinationSchedule, history: [BackupRun], now: Date
+    ) -> DestinationRow {
+        DestinationRow(
+            destination: Destination(
+                id: schedule.destinationID, name: "Removed destination", kind: .local,
+                isLastUsed: false),
+            hasSchedule: true,
+            isEnabled: schedule.isEnabled,
+            scheduleSummary: scheduleSummary(schedule),
+            statusText: "No longer in Time Machine",
+            progress: nil,
+            progressDetailText: nil,
+            isBusy: false,
+            lastRunText: lastRunText(for: schedule.destinationID, history: history, now: now),
+            nextRunText: "",
+            isDetached: true)
     }
 
     private func scheduleSummary(_ schedule: DestinationSchedule?) -> String {
@@ -107,7 +139,7 @@ struct RowBuilder {
                 guard $0.destinationID == id else { return false }
                 switch $0.outcome {
                 case .running, .skipped: return false
-                case .completed, .failed, .cancelled: return true
+                case .completed, .failed, .cancelled, .unconfirmed: return true
                 }
             })
         else { return "Never" }
@@ -120,6 +152,7 @@ struct RowBuilder {
         case .cancelled: return "Cancelled \(ago)"
         case .failed: return "Failed \(ago)"
         case .skipped: return "Skipped \(ago)"
+        case .unconfirmed: return "Not confirmed \(ago)"
         }
     }
 

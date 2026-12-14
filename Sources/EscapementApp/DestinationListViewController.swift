@@ -12,8 +12,9 @@ final class DestinationListViewController: NSViewController, NSTableViewDataSour
         case name, nextBackup, status
     }
 
-    /// Reports the newly selected destination (or nil).
-    var onSelect: ((Destination?) -> Void)?
+    /// Reports the newly selected destination (or nil), and whether its row is
+    /// a detached one.
+    var onSelect: ((Destination?, _ isDetached: Bool) -> Void)?
     /// Consulted before a selection change; return false to keep the current
     /// selection (e.g. the user cancelled a discard prompt).
     var shouldChangeSelection: (() -> Bool)?
@@ -25,11 +26,12 @@ final class DestinationListViewController: NSViewController, NSTableViewDataSour
     private var allRows: [DestinationRow] = []
     private var visibleRows: [DestinationRow] = []
 
-    /// The destination last reported to `onSelect`. `onSelect` fires only when
-    /// the selected destination genuinely changes, so the periodic refresh —
-    /// which must reload and re-select the same row — does not re-notify and
-    /// wipe the inspector's in-progress edits.
+    /// The selection last reported to `onSelect`. `onSelect` fires only when
+    /// the selected destination genuinely changes, or moves between listed and
+    /// detached, so the periodic refresh — which must reload and re-select the
+    /// same row — does not re-notify and wipe the inspector's in-progress edits.
     private var lastReportedID: String?
+    private var lastReportedDetached = false
     /// Suppresses selection callbacks while the list is being programmatically
     /// reloaded (reloadData clears then restores the selection, which would
     /// otherwise fire spurious change notifications).
@@ -102,9 +104,13 @@ final class DestinationListViewController: NSViewController, NSTableViewDataSour
     }
 
     var selectedDestinationID: String? {
+        selectedRow?.destination.id
+    }
+
+    private var selectedRow: DestinationRow? {
         let row = tableView.selectedRow
         guard row >= 0, row < visibleRows.count else { return nil }
-        return visibleRows[row].destination.id
+        return visibleRows[row]
     }
 
     /// Reloads and re-selects under callback suppression, then reports the
@@ -120,10 +126,13 @@ final class DestinationListViewController: NSViewController, NSTableViewDataSour
     }
 
     private func reconcileSelection() {
-        let id = selectedDestinationID
-        guard id != lastReportedID else { return }
+        let row = selectedRow
+        let id = row?.destination.id
+        let isDetached = row?.isDetached ?? false
+        guard id != lastReportedID || isDetached != lastReportedDetached else { return }
         lastReportedID = id
-        onSelect?(id.flatMap { key in visibleRows.first { $0.destination.id == key }?.destination })
+        lastReportedDetached = isDetached
+        onSelect?(row?.destination, isDetached)
     }
 
     private func applyFilterAndSort() {
@@ -133,8 +142,13 @@ final class DestinationListViewController: NSViewController, NSTableViewDataSour
             rows = rows.filter {
                 $0.destination.name.lowercased().contains(query)
                     || $0.scheduleSummary.lowercased().contains(query)
+                    // A detached row's name says nothing about which it is.
+                    || ($0.isDetached && $0.destination.id.lowercased().contains(query))
             }
         }
+        // Detached rows stay last, in configuration order, under every sort.
+        let detached = rows.filter(\.isDetached)
+        rows.removeAll(where: \.isDetached)
         switch Sort(rawValue: sortPopUp.indexOfSelectedItem) ?? .name {
         case .name:
             rows.sort { $0.destination.name.localizedCaseInsensitiveCompare($1.destination.name) == .orderedAscending }
@@ -144,12 +158,15 @@ final class DestinationListViewController: NSViewController, NSTableViewDataSour
         case .status:
             rows.sort { ($0.isBusy ? 0 : 1, $0.destination.name) < ($1.isBusy ? 0 : 1, $1.destination.name) }
         }
-        visibleRows = rows
+        visibleRows = rows + detached
         tableView.reloadData()
     }
 
     private func restoreSelection(preferring id: String?) {
         guard let id, let index = visibleRows.firstIndex(where: { $0.destination.id == id }) else {
+            // The reload keeps the selected *index*, which now holds some other
+            // row. Cleared programmatically, so no discard prompt is consulted.
+            tableView.selectRowIndexes([], byExtendingSelection: false)
             return
         }
         tableView.selectRowIndexes([index], byExtendingSelection: false)
@@ -194,6 +211,8 @@ final class DestinationCardView: NSTableCellView {
     private let nextLabel = NSTextField(labelWithString: "")
     private let lastLabel = NSTextField(labelWithString: "")
     private let progress = NSProgressIndicator()
+    private var minStatusWidth: NSLayoutConstraint!
+    private var fullStatusWidth: NSLayoutConstraint!
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -233,6 +252,11 @@ final class DestinationCardView: NSTableCellView {
             v.translatesAutoresizingMaskIntoConstraints = false
             addSubview(v)
         }
+        // Wide enough for the detached status on two lines.
+        minStatusWidth = statusLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 84)
+        // Keeps it on one line wherever there is room.
+        fullStatusWidth = statusLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 0)
+        fullStatusWidth.priority = .defaultHigh - 1
         NSLayoutConstraint.activate([
             iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 14),
             iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -252,13 +276,24 @@ final class DestinationCardView: NSTableCellView {
     func configure(with row: DestinationRow) {
         iconView.image = DestinationIcons.image(for: row.destination.kind)
         nameLabel.stringValue = row.destination.name
+        nameLabel.lineBreakMode = row.isDetached ? .byTruncatingTail : .byClipping
         summaryLabel.stringValue = row.scheduleSummary
         statusLabel.stringValue = row.statusText
         statusLabel.textColor = row.isBusy ? .controlAccentColor : .secondaryLabelColor
+        // The detached status is too long to sit beside the name in a narrow
+        // list, so it alone may wrap, and gives way before the name does.
+        statusLabel.maximumNumberOfLines = row.isDetached ? 2 : 1
+        statusLabel.lineBreakMode = row.isDetached ? .byWordWrapping : .byClipping
+        statusLabel.setContentCompressionResistancePriority(
+            row.isDetached ? .defaultHigh - 1 : .defaultHigh, for: .horizontal)
+        fullStatusWidth.constant = ceil(statusLabel.attributedStringValue.size().width) + 4
+        minStatusWidth.isActive = row.isDetached
+        fullStatusWidth.isActive = row.isDetached
         if row.isBusy, let detail = row.progressDetailText {
             nextLabel.stringValue = detail
         } else {
-            nextLabel.stringValue = row.hasSchedule ? "Next: \(row.nextRunText)" : ""
+            nextLabel.stringValue =
+                row.hasSchedule && !row.isDetached ? "Next: \(row.nextRunText)" : ""
         }
         lastLabel.stringValue = "Last: \(row.lastRunText)"
 

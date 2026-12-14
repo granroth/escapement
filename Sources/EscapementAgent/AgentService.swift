@@ -171,6 +171,7 @@ final class AgentService: NSObject, StatusItemActions, UNUserNotificationCenterD
                 await runner.backUpNow(destinationID: destinationID)
             case .stop:
                 log.log("manual stop requested")
+                await runner.noteStopRequested()
                 try? await control.stopBackup()
             case .pause(let until):
                 log.log("pause requested")
@@ -342,14 +343,18 @@ final class AgentService: NSObject, StatusItemActions, UNUserNotificationCenterD
         observeMenuBarSuppression(wanted: configuration.showsMenuBarIcon)
         guard configuration.showsMenuBarIcon else { return }
 
-        let destinations = (try? await control.destinations()) ?? []
+        // A failed fetch stays distinct from an empty list: only a list that
+        // was actually read can say a scheduled destination is gone.
+        let fetched = try? await control.destinations()
+        let destinations = fetched ?? []
         let activity = (try? await control.activity()) ?? .idle
         let history = (try? historyStore.load()) ?? []
         let state = await runner.currentState()
 
         let summary = summaryBuilder.summary(
             destinations: destinations, configuration: configuration, state: state,
-            history: history, activity: activity, now: Date())
+            history: history, activity: activity, now: Date(),
+            listedDestinationIDs: fetched.map { Set($0.map(\.id)) })
 
         statusItem.update(
             StatusMenuModel(
@@ -370,6 +375,7 @@ final class AgentService: NSObject, StatusItemActions, UNUserNotificationCenterD
 
     func statusItemStop() {
         Task {
+            await runner.noteStopRequested()
             try? await control.stopBackup()
             await tick()
         }
@@ -445,8 +451,11 @@ final class AgentService: NSObject, StatusItemActions, UNUserNotificationCenterD
             log.error("tmutil status failed: \(String(describing: error), privacy: .public)")
             activity = .idle
         }
+        // A run still being judged needs the next look as soon as a live one
+        // does, or its result, and the slot it holds, wait for the idle timer.
+        let settling = await runner.isSettling
         let interval: TimeInterval
-        if activity == .idle {
+        if activity == .idle, !settling {
             let next = await runner.nextWakeUp()
             let seconds = next.map { max(1, $0.timeIntervalSinceNow) } ?? idleCap
             interval = min(seconds, idleCap)

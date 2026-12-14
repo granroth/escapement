@@ -24,6 +24,9 @@ final class AppController {
 
     // Live state, read by the view controllers after each change notification.
     private(set) var destinations: [Destination] = []
+    /// False until a destination fetch succeeds. Until then an empty list says
+    /// nothing about which schedules have lost their destination.
+    private(set) var hasLoadedDestinations = false
     private(set) var activity: BackupActivity = .idle
     private(set) var automaticState: AutomaticBackupState = .unknown
     private(set) var configuration = Configuration()
@@ -96,8 +99,9 @@ final class AppController {
     var rows: [DestinationRow] {
         RowBuilder(calendar: calendar, locale: locale)
             .rows(
-                destinations: destinations, configuration: configuration,
-                history: history, activity: activity, now: Date())
+                destinations: destinations, hasLoadedDestinations: hasLoadedDestinations,
+                configuration: configuration, history: history, activity: activity,
+                now: Date())
     }
 
     var isBackupRunning: Bool {
@@ -313,11 +317,14 @@ final class AppController {
 
     /// Reads everything for display. No firing, no history writes.
     private func refreshState() async {
-        let destinations = (try? await control.destinations()) ?? self.destinations
+        let fetched = try? await control.destinations()
         let activity = (try? await control.activity()) ?? .idle
         let automaticState = await control.automaticBackupState()
 
-        self.destinations = destinations
+        // The fallback is read here, after the last await: an overlapping refresh
+        // may have stored a newer list since this one began.
+        self.destinations = fetched ?? self.destinations
+        if fetched != nil { hasLoadedDestinations = true }
         self.activity = activity
         self.automaticState = automaticState
         self.configuration = (try? configurationStore.load()) ?? configuration

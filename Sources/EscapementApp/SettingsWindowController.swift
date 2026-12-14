@@ -37,6 +37,10 @@ final class SettingsWindowController: NSWindowController {
     private var isShowingMenuBarBlocked = false
     private let menuBarCheckbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
     private let notifyCheckbox = NSButton(checkboxWithTitle: "", target: nil, action: nil)
+    /// Says which kind of result the user is getting: exact, read from Time
+    /// Machine's own record, or estimated until Full Disk Access is granted.
+    /// Always shown, so it is sized with the window like the separators.
+    private let backupRecordLabel = NSTextField(wrappingLabelWithString: "")
     private let updateIntervalPopup = NSPopUpButton(frame: .zero, pullsDown: false)
     private let checkNowButton = NSButton(title: "Check Now", target: nil, action: nil)
     private let updateStatusLabel = NSTextField(labelWithString: "")
@@ -122,6 +126,16 @@ final class SettingsWindowController: NSWindowController {
         notifyCheckbox.target = self
         notifyCheckbox.action = #selector(toggleNotifications)
 
+        backupRecordLabel.stringValue = Self.backupRecordText(
+            readable: controller.agentState.backupRecordReadable)
+        backupRecordLabel.font = .systemFont(ofSize: 11)
+        backupRecordLabel.textColor = .secondaryLabelColor
+        // Wraps within the same 420 points as the separators, so the text
+        // cannot widen the window.
+        backupRecordLabel.preferredMaxLayoutWidth = 420
+        backupRecordLabel.setContentCompressionResistancePriority(
+            .defaultLow, for: .horizontal)
+
         let updateHeading = NSTextField(labelWithString: "Check for Updates")
         updateHeading.font = .boldSystemFont(ofSize: 13)
 
@@ -162,6 +176,7 @@ final class SettingsWindowController: NSWindowController {
             heading, statusLabel, buttons,
             separator(),
             menuBarCheckbox, menuBarBlockedLabel, menuBarSettingsButton, notifyCheckbox,
+            backupRecordLabel,
             separator(),
             updateHeading, updateControls, updateStatusRow,
         ])
@@ -188,6 +203,14 @@ final class SettingsWindowController: NSWindowController {
         // what it holds rather than left with dead space below the checkboxes.
         window?.setContentSize(content.fittingSize)
         window?.center()
+    }
+
+    private static func backupRecordText(readable: Bool?) -> String {
+        if readable == true {
+            return "Backup results come from Time Machine's own record."
+        }
+        return "Backup results are estimated. With Full Disk Access, Escapement reads them "
+            + "from Time Machine's own record."
     }
 
     private func separator() -> NSView {
@@ -257,6 +280,17 @@ final class SettingsWindowController: NSWindowController {
             }
         }
         notifyCheckbox.state = controller.configuration.notifiesOnFailure ? .on : .off
+
+        // Resize only when the wording changes, for the same reason as the
+        // menu bar explanation above.
+        let recordText = Self.backupRecordText(
+            readable: controller.agentState.backupRecordReadable)
+        if backupRecordLabel.stringValue != recordText {
+            backupRecordLabel.stringValue = recordText
+            if let window, let content = window.contentView {
+                window.setContentSize(content.fittingSize)
+            }
+        }
 
         if let index = intervalOptions.firstIndex(where: {
             $0.0 == controller.configuration.updateCheckInterval

@@ -23,6 +23,7 @@ public enum BackupActivity: Hashable, Sendable {
         case copying
         case thinning
         case finishing
+        case postBackupThinning
         case other(String)
 
         public init(rawValue: String) {
@@ -31,9 +32,19 @@ public enum BackupActivity: Hashable, Sendable {
             case "PreparingSourceVolumes", "Preparing", "FindingBackupVol": self = .preparing
             case "FindingChanges": self = .findingChanges
             case "Copying": self = .copying
-            case "ThinningPreBackup", "ThinningPostBackup", "Thinning": self = .thinning
+            case "ThinningPreBackup", "Thinning": self = .thinning
+            case "ThinningPostBackup": self = .postBackupThinning
             case "Finishing": self = .finishing
             default: self = .other(rawValue)
+            }
+        }
+
+        /// Whether this phase only follows a finished copy.
+        public var isAfterCopy: Bool {
+            switch self {
+            case .finishing, .postBackupThinning: return true
+            case .mountingDiskImage, .preparing, .findingChanges, .copying, .thinning, .other:
+                return false
             }
         }
     }

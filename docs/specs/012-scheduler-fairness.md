@@ -1,6 +1,6 @@
 # Spec 012 — Scheduler fairness and stall recovery
 
-Status: implemented
+Status: implemented; §1, §3 and §4 amended by spec 020
 
 ## Problem
 
@@ -55,6 +55,13 @@ Replace "most overdue wins" with "least recently attempted wins".
 Among the schedules that are due, start the one with the oldest `attempt(d)`.
 Ties break on the earlier due occurrence, then on configuration order, so the
 existing behaviour is preserved whenever attempt times are equal.
+
+**Amended by spec 020 (D1, D5).** The ordering applies among *eligible*
+destinations only. A destination in retry cooldown, or one Time Machine no
+longer lists, is left out of the choice, so it cannot hold the slot while it
+waits. As written here, the single winner was chosen first and nothing started
+when it was in cooldown, which let one failing destination block the others
+for up to `maxRetryCooldown`.
 
 Due-ness is unchanged: it still derives from `lastCompletedRuns`, so a
 destination whose backup failed stays due and is retried rather than being
@@ -115,6 +122,10 @@ count. A destination that cannot be backed up therefore fades into the
 background instead of consuming the slot on a loop, while a transient failure
 still retries promptly.
 
+**Amended by spec 020 (D12).** A run that ends `.unconfirmed` is not a
+failure. The count of consecutive failures stops at it, so the wait after it
+is the flat `retryCooldown`.
+
 ## 4. Visibility
 
 Two additions, because the live state and the historical record answer
@@ -146,6 +157,15 @@ still yields a single skipped occurrence, not one per day and not one per
 poll. What was missing from the Activity Log was not a record per missed day —
 it is that a blocked tick left no record at all.
 
+**Amended by spec 020 (D16, D17).** The paragraph above is reversed. A
+`.skipped` row is recorded for each scheduled time that passes while the
+destination is blocked and the agent is awake and not paused, keyed on the
+*newest* scheduled time at or before now, not on the oldest due occurrence. An
+hourly schedule blocked for six hours yields six rows. Every new row carries a
+reason. The destination that wins the decision but is deferred gets rows like
+any other. A destination gets no row in the seconds between its own backup
+ending and the agent judging it.
+
 Two consequences to hold onto:
 
 - `lastCompletedRuns` must continue to ignore `.skipped`; a skipped occurrence
@@ -156,7 +176,8 @@ Two consequences to hold onto:
 Adding an enum case is additive for decoding existing `history.json` files. A
 history containing `.skipped` will not decode in an older build, which is
 acceptable for a forward-only change and consistent with how `schemaVersion` is
-handled in spec 003.
+handled in spec 003. Spec 020 D19 states what an older build does with such a
+file, and applies the same rule to `.unconfirmed`.
 
 ## Open decision — a hard cap on slot tenure
 

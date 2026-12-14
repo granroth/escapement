@@ -57,11 +57,13 @@ struct StatusSummaryTests {
         state: AgentState = AgentState(),
         history: [BackupRun] = [],
         activity: BackupActivity = .idle,
-        now: Date? = nil
+        now: Date? = nil,
+        listedDestinationIDs: Set<String>? = nil
     ) -> StatusSummary {
         builder.summary(
             destinations: [backups], configuration: configuration, state: state,
-            history: history, activity: activity, now: now ?? date(2026, 3, 10, 12, 0))
+            history: history, activity: activity, now: now ?? date(2026, 3, 10, 12, 0),
+            listedDestinationIDs: listedDestinationIDs)
     }
 
     // MARK: - State line priority
@@ -171,8 +173,10 @@ struct StatusSummaryTests {
                 destinationID: "GONE",
                 recurrence: .daily(times: [TimeOfDay(hour: 15, minute: 0)!])!,
                 isEnabled: true, effectiveFrom: date(2026, 3, 1)))
-        // Better to name the unknown id than to silently claim nothing is due.
-        #expect(plain(summary(configuration: config).stateLine) == "Next backup: GONE at 3:00 PM")
+        // With the destination list unknown, better to name the unknown id than
+        // to silently claim nothing is due.
+        let line = summary(configuration: config, listedDestinationIDs: nil).stateLine
+        #expect(plain(line) == "Next backup: GONE at 3:00 PM")
     }
 
     // MARK: - Latest line
@@ -203,5 +207,47 @@ struct StatusSummaryTests {
         failed.outcome = .failed(reason: "destination unreachable")
 
         #expect(plain(summary(history: [failed]).latestLine) == "Latest backup: failed Today at 9:05 AM")
+    }
+
+    // MARK: - Listed destinations
+
+    private func twoSchedules() -> Configuration {
+        var config = dailyConfig(hour: 15)
+        config.upsert(
+            DestinationSchedule(
+                destinationID: "GONE",
+                recurrence: .daily(times: [TimeOfDay(hour: 14, minute: 0)!])!,
+                isEnabled: true, effectiveFrom: date(2026, 3, 1)))
+        return config
+    }
+
+    @Test("T33: a schedule outside the listed destinations is not named")
+    func unlistedScheduleIgnored() {
+        let s = summary(configuration: twoSchedules(), listedDestinationIDs: ["D1"])
+        #expect(plain(s.stateLine) == "Next backup: Backups at 3:00 PM")
+    }
+
+    @Test("T33: with every schedule outside the listed set, nothing is scheduled")
+    func nothingListed() {
+        let s = summary(configuration: twoSchedules(), listedDestinationIDs: [])
+        #expect(plain(s.stateLine) == "No backups scheduled")
+    }
+
+    @Test("T33: with the list unknown, every schedule counts")
+    func listUnknown() {
+        let s = summary(configuration: twoSchedules(), listedDestinationIDs: nil)
+        #expect(plain(s.stateLine) == "Next backup: GONE at 2:00 PM")
+    }
+
+    @Test("T34: an unconfirmed latest run is reported as not confirmed")
+    func latestUnconfirmed() {
+        var run = BackupRun(
+            destinationID: "D1", trigger: .scheduled, startedAt: date(2026, 3, 10, 9, 0))
+        run.finishedAt = date(2026, 3, 10, 9, 5)
+        run.outcome = .unconfirmed
+
+        #expect(
+            plain(summary(history: [run]).latestLine)
+                == "Latest backup: not confirmed Today at 9:05 AM")
     }
 }

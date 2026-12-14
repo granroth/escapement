@@ -115,8 +115,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
     }
 
     private func wireSelection() {
-        listVC.onSelect = { [weak self] destination in
-            self?.inspectorVC.showDestination(destination)
+        listVC.onSelect = { [weak self] destination, isDetached in
+            self?.inspectorVC.showDestination(destination, isDetached: isDetached)
             self?.refreshToolbar()
         }
         listVC.shouldChangeSelection = { [weak self] in
@@ -256,7 +256,8 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
                 systemSymbolName: "arrow.clockwise", accessibilityDescription: "Back Up Now")
             // A manual backup is run by the agent, so it needs the agent enabled.
             backupItem.isEnabled =
-                selected != nil && !controller.isBackupRunning && controller.isAgentEnabled
+                selected != nil && selected?.isDetached != true && !controller.isBackupRunning
+                && controller.isAgentEnabled
         }
     }
 
@@ -290,7 +291,11 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
             item.target = self
             item.action = #selector(backupAction)
             item.isBordered = true
+            // `refreshToolbar` owns the enabled state. Automatic validation
+            // would switch the button back on, since the target responds.
+            item.autovalidates = false
             backupItem = item
+            refreshToolbar()
             return item
         case toggleIdentifier:
             let item = NSToolbarItem(itemIdentifier: identifier)
@@ -310,7 +315,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
     // MARK: - Actions
 
     @objc private func backupAction() {
-        guard let row = selectedRow else { return }
+        guard let row = selectedRow, !row.isDetached else { return }
         if row.isBusy {
             controller.stopBackup()
         } else {
@@ -320,7 +325,7 @@ final class MainWindowController: NSWindowController, NSToolbarDelegate {
 
     /// Menu "Back Up Now": starts a backup for the selected destination if idle.
     func menuBackUpNow() {
-        guard let row = selectedRow, !row.isBusy, !controller.isBackupRunning,
+        guard let row = selectedRow, !row.isDetached, !row.isBusy, !controller.isBackupRunning,
             controller.isAgentEnabled
         else { return }
         controller.backUpNow(destinationID: row.destination.id)

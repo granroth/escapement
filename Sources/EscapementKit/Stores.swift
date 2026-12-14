@@ -103,10 +103,12 @@ public struct HistoryStore: Sendable {
         }
     }
 
-    /// The most recent completed run per destination, for the scheduler's
-    /// last-run reference. Only `.completed` runs count: a failed, cancelled,
-    /// or skipped attempt did not back anything up, so it must not suppress
-    /// the next scheduled attempt.
+    /// The most recent reference run per destination, for the scheduler's
+    /// last-run reference. A `.completed` run is one, and so is the second of
+    /// two `.unconfirmed` runs in a row: an unconfirmed backup is retried once,
+    /// then the schedule moves on. A failed, cancelled, or skipped attempt did
+    /// not back anything up, so it must not suppress the next scheduled
+    /// attempt.
     public func lastCompletedRuns() throws -> [String: Date] {
         Self.lastCompleted(in: try load())
     }
@@ -123,7 +125,23 @@ public struct HistoryStore: Sendable {
     /// loaded run list and want to avoid a second read within one tick.
     static func lastCompleted(in runs: [BackupRun]) -> [String: Date] {
         var result: [String: Date] = [:]
-        for run in runs where run.outcome == .completed {
+        var unconfirmed: [String: Int] = [:]
+        // Oldest first: whether an unconfirmed run counts depends on what
+        // came before it.
+        for run in runs.reversed().sorted(by: { $0.startedAt < $1.startedAt }) {
+            switch run.outcome {
+            case .running, .skipped:
+                continue
+            case .failed, .cancelled:
+                unconfirmed[run.destinationID] = 0
+                continue
+            case .unconfirmed:
+                let count = unconfirmed[run.destinationID, default: 0] + 1
+                unconfirmed[run.destinationID] = count % 2
+                if count < 2 { continue }
+            case .completed:
+                unconfirmed[run.destinationID] = 0
+            }
             let when = run.finishedAt ?? run.startedAt
             if let existing = result[run.destinationID], existing >= when { continue }
             result[run.destinationID] = when

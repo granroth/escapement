@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>AutoBackup</key><false/>
+<key>Destinations</key><array>
+	<dict>
+		<key>DestinationID</key><string>11111111-1111-1111-1111-111111111111</string>
+		<key>LastKnownVolumeName</key><string>Example Network Backup</string>
+		<key>RESULT</key><integer>0</integer>
+		<key>SnapshotDates</key><array>
+			<date>2026-03-07T10:00:00Z</date>
+			<date>2026-03-08T10:12:00Z</date>
+			<date>2026-03-09T10:26:00Z</date>
+		</array>
+	</dict>
+	<dict>
+		<key>DestinationID</key><string>22222222-2222-2222-2222-222222222222</string>
+		<key>LastKnownVolumeName</key><string>Example Local Backup</string>
+		<key>RESULT</key><integer>22</integer>
+		<key>SnapshotDates</key><array>
+			<date>2025-11-01T09:00:00Z</date>
+			<date>2025-11-02T09:00:00Z</date>
+		</array>
+	</dict>
+	<dict>
+		<key>LastKnownVolumeName</key><string>Example Nameless Backup</string>
+		<key>RESULT</key><integer>0</integer>
+		<key>SnapshotDates</key><array>
+			<date>2026-03-09T11:00:00Z</date>
+		</array>
+	</dict>
+	<dict>
+		<key>DestinationID</key><string>33333333-3333-3333-3333-333333333333</string>
+		<key>LastKnownVolumeName</key><string>Example New Backup</string>
+	</dict>
+</array>
+</dict></plist>

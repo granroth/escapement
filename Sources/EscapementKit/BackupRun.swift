@@ -22,6 +22,8 @@ public struct BackupRun: Codable, Hashable, Sendable, Identifiable {
         /// known.
         case failed(reason: String?)
         case cancelled
+        /// The backup ended without any evidence that it finished.
+        case unconfirmed
         /// A due occurrence that could not be started this tick — the slot
         /// was held by another destination, or a retry cooldown was in
         /// effect. `startedAt` is the occurrence that was skipped, not an

@@ -67,8 +67,10 @@ to set.
 
 Escapement needs no administrator password, installs no privileged helper, and
 does not require Full Disk Access. It offers Full Disk Access once, on first
-run, purely so it can read Time Machine's preferences and warn you when macOS's
-own scheduler is still on; declining costs you only that warning.
+run, so it can read Time Machine's preferences. With access it warns you when
+macOS's own scheduler is still on, and it takes each backup's result from Time
+Machine's own record. Without access you lose the warning, and results are
+estimated from what Escapement watched the backup do.
 
 ## Status
 

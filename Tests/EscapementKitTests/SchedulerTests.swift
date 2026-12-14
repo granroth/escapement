@@ -262,3 +262,157 @@ struct SchedulerWakeTests {
         #expect(next == date(2026, 3, 11, 3, 0))
     }
 }
+
+private func hourlySchedule(_ id: String, from: Date) -> DestinationSchedule {
+    DestinationSchedule(
+        destinationID: id, recurrence: .hourly(everyHours: 1, minute: 0)!, isEnabled: true,
+        effectiveFrom: from)
+}
+
+@Suite("Scheduler exclusion")
+struct SchedulerExclusionTests {
+    private let scheduler = Scheduler(calendar: calendar())
+
+    private let now = date(2026, 3, 10, 12, 0)
+    private let schedules = [
+        dailySchedule("A", at: 3, from: date(2026, 3, 1)),
+        dailySchedule("B", at: 3, from: date(2026, 3, 1)),
+    ]
+
+    @Test("T1: an excluded destination gives up the slot to the next due one")
+    func excludedIsPassedOver() {
+        // A has the older attempt, so it would win if it were allowed to.
+        let decision = scheduler.decision(
+            now: now, schedules: schedules, lastRuns: [:],
+            lastAttempts: ["A": date(2026, 3, 9, 3, 0), "B": date(2026, 3, 9, 4, 0)],
+            excluding: ["A"], activity: .idle)
+        #expect(decision == .start(destinationID: "B"))
+    }
+
+    @Test("T2: with every due destination excluded there is nothing to start")
+    func allExcludedIsIdle() {
+        let decision = scheduler.decision(
+            now: now, schedules: schedules, lastRuns: [:], excluding: ["A", "B"],
+            activity: .idle)
+        #expect(decision == .idle)
+    }
+}
+
+@Suite("Scheduler reference and latest occurrence")
+struct SchedulerReferenceTests {
+    private let scheduler = Scheduler(calendar: calendar())
+
+    @Test("T3: an occurrence before effectiveFrom is never due, despite an older completed run")
+    func neverLooksBehindEffectiveFrom() {
+        // Edited at 23:27: today's 14:30 is behind the edit.
+        let s = dailySchedule("A", at: 14, minute: 30, from: date(2026, 3, 10, 23, 27))
+        let lastRuns = ["A": date(2026, 3, 10, 9, 0)]
+        func decision(_ now: Date) -> SchedulerDecision {
+            scheduler.decision(now: now, schedules: [s], lastRuns: lastRuns, activity: .idle)
+        }
+
+        #expect(decision(date(2026, 3, 10, 23, 30)) == .idle)
+        #expect(decision(date(2026, 3, 11, 14, 29)) == .idle)
+        #expect(decision(date(2026, 3, 11, 14, 30)) == .start(destinationID: "A"))
+    }
+
+    @Test("T4: with no completed run the reference is effectiveFrom")
+    func effectiveFromIsTheReferenceWithoutARun() {
+        let s = dailySchedule("A", at: 3, from: date(2026, 3, 9, 12, 0))
+        let due = scheduler.dueSchedules(
+            now: date(2026, 3, 12, 12, 0), schedules: [s], lastRuns: [:])
+        #expect(due.map(\.occurrence) == [date(2026, 3, 10, 3, 0)])
+    }
+
+    @Test("T5: an overdue hourly schedule reports both its oldest and its newest occurrence")
+    func latestOccurrenceOfHourly() throws {
+        let s = hourlySchedule("A", from: date(2026, 3, 1))
+        let due = scheduler.dueSchedules(
+            now: date(2026, 3, 10, 12, 20), schedules: [s],
+            lastRuns: ["A": date(2026, 3, 10, 6, 20)])
+        let entry = try #require(due.first)
+        #expect(entry.occurrence == date(2026, 3, 10, 7, 0))
+        #expect(entry.latestOccurrence == date(2026, 3, 10, 12, 0))
+
+        // "At or before now" includes now itself.
+        let onTheHour = scheduler.dueSchedules(
+            now: date(2026, 3, 10, 12, 0), schedules: [s],
+            lastRuns: ["A": date(2026, 3, 10, 6, 20)])
+        #expect(onTheHour.first?.latestOccurrence == date(2026, 3, 10, 12, 0))
+    }
+
+    @Test("T5: a daily schedule due once has equal oldest and newest occurrences")
+    func latestOccurrenceOfSingleDue() throws {
+        let s = dailySchedule("A", at: 3, from: date(2026, 3, 9, 12, 0))
+        let due = scheduler.dueSchedules(
+            now: date(2026, 3, 10, 12, 0), schedules: [s], lastRuns: [:])
+        let entry = try #require(due.first)
+        #expect(entry.occurrence == date(2026, 3, 10, 3, 0))
+        #expect(entry.latestOccurrence == entry.occurrence)
+    }
+
+    @Test("T6: the newest occurrence never precedes effectiveFrom")
+    func latestOccurrenceRespectsEffectiveFrom() throws {
+        let s = dailySchedule("A", at: 3, from: date(2026, 3, 10, 12, 0))
+        let due = scheduler.dueSchedules(
+            now: date(2026, 3, 11, 4, 0), schedules: [s], lastRuns: ["A": date(2026, 3, 1)])
+        let entry = try #require(due.first)
+        #expect(entry.occurrence == date(2026, 3, 11, 3, 0))
+        #expect(entry.latestOccurrence == date(2026, 3, 11, 3, 0))
+    }
+
+    @Test("T6: a reference 90 days old still yields the newest occurrence at or before now")
+    func latestOccurrenceFromAnOldReference() throws {
+        let now = date(2026, 6, 10, 12, 20)
+        let reference = now.addingTimeInterval(-90 * 24 * 60 * 60)
+        let s = hourlySchedule("A", from: now.addingTimeInterval(-100 * 24 * 60 * 60))
+        let due = scheduler.dueSchedules(now: now, schedules: [s], lastRuns: ["A": reference])
+        let entry = try #require(due.first)
+        #expect(entry.latestOccurrence == date(2026, 6, 10, 12, 0))
+    }
+}
+
+extension SchedulerReferenceTests {
+
+    private func entry(
+        _ schedule: DestinationSchedule, now: Date, lastRuns: [String: Date] = [:]
+    ) throws -> (destinationID: String, occurrence: Date, latestOccurrence: Date) {
+        try #require(
+            scheduler.dueSchedules(now: now, schedules: [schedule], lastRuns: lastRuns).first)
+    }
+
+    @Test("T6: a newest time more than 32 days back is still found, monthly on the 31st")
+    func latestOccurrenceOfSparseMonthly() throws {
+        // February has no 31st, so on 30 March the newest time is 31 January.
+        let s = DestinationSchedule(
+            destinationID: "A",
+            recurrence: .monthly(days: [31], times: [TimeOfDay(hour: 3, minute: 0)!])!,
+            isEnabled: true, effectiveFrom: date(2025, 12, 1))
+
+        let due = try entry(s, now: date(2026, 3, 30, 12, 0))
+
+        #expect(due.occurrence == date(2025, 12, 31, 3, 0))
+        #expect(due.latestOccurrence == date(2026, 1, 31, 3, 0))
+    }
+
+    @Test("T6: a newest time more than 32 days back is still found, every 100 days")
+    func latestOccurrenceOfSparseDaily() throws {
+        // Firing days are 100, 200 and 300 days after the anchor. The last run
+        // was on day 110, 250 days ago, so the newest firing day is 60 days ago.
+        let now = date(2026, 6, 10, 12, 0)
+        func day(_ daysAgo: Int, hour: Int) -> Date {
+            let cal = calendar()
+            let day = cal.date(byAdding: .day, value: -daysAgo, to: cal.startOfDay(for: now))!
+            return cal.date(bySettingHour: hour, minute: 0, second: 0, of: day)!
+        }
+        let s = DestinationSchedule(
+            destinationID: "A",
+            recurrence: .daily(everyDays: 100, times: [TimeOfDay(hour: 3, minute: 0)!])!,
+            isEnabled: true, effectiveFrom: day(360, hour: 12))
+
+        let due = try entry(s, now: now, lastRuns: ["A": day(250, hour: 12)])
+
+        #expect(due.occurrence == day(160, hour: 3))
+        #expect(due.latestOccurrence == day(60, hour: 3))
+    }
+}

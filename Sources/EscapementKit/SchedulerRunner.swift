@@ -23,7 +23,7 @@ public actor SchedulerRunner {
     /// still want the backup to happen — so without this the destination would
     /// stay due and be retried on every tick, hammering an unreachable disk.
     /// The cooldown turns that into an occasional retry instead of a storm.
-    /// It doubles with each consecutive non-completing attempt, up to
+    /// It doubles with each consecutive failed or cancelled attempt, up to
     /// `maxRetryCooldown` — see `cooldown(consecutiveFailures:)`.
     private let retryCooldown: TimeInterval
 
@@ -37,6 +37,12 @@ public actor SchedulerRunner {
     /// slot is reclaimed. Generous by design: a long `FindingChanges` or
     /// `Thinning` phase legitimately reports no byte movement.
     private let stallTimeout: TimeInterval
+
+    /// How long a run must stay non-live before it is judged.
+    private let closeConfirmation: TimeInterval
+
+    /// How old the destination list may grow before it is fetched again.
+    private let destinationListMaxAge: TimeInterval
 
     private let control: any TimeMachineControlling
     private let configuration: ConfigurationStore
@@ -56,17 +62,41 @@ public actor SchedulerRunner {
         /// distinguishes a cancellation from a clean finish, since both reach
         /// `.idle` the same way. Set for every run, not just adopted ones: it
         /// is also what makes Escapement's own Stop command record
-        /// `.cancelled` instead of `.completed`.
+        /// `.cancelled`.
         var observedStopping: Bool
-        /// Set on the first non-live poll of an *adopted* run, cleared on any
-        /// live observation. An adopted run closes only on the second
-        /// consecutive non-live poll — see the confirmation rule in spec 015
-        /// §4 — because unlike a run Escapement started, nothing else will
-        /// ever re-open one it closed too early, so a single bad sample would
-        /// mint a duplicate record rather than merely closing one run wrong.
-        var awaitingCloseConfirmation: Bool
+        /// Whether a phase that only follows a finished copy has been seen —
+        /// the one sign of completion available without Time Machine's record.
+        var observedAfterCopy = false
+        /// When the run was first seen not live, cleared by any live
+        /// observation. Short of a new snapshot, a run is judged only once it
+        /// has stayed not live for `closeConfirmation`: one bad sample must
+        /// not decide an outcome, and nothing would re-open a record closed
+        /// too early.
+        var nonLiveSince: Date?
     }
+
+    /// Holds Time Machine's one slot: nothing is started while this is non-nil,
+    /// whatever `tmutil status` says (spec 020 D2).
     private var openRun: OpenRun?
+
+    /// When each stranded record — `.running` in history but not the open run —
+    /// was first seen not live. The record holds the slot from then until a
+    /// tick judges it; the date decides only when S2 may apply. The entry
+    /// outlives a failed close, so a record that cannot be rewritten does not
+    /// start a new wait.
+    private var strandedNonLiveSince: [BackupRun.ID: Date] = [:]
+
+    /// Stranded records a tick judged but could not close because the write
+    /// failed. They no longer hold the slot: a broken history file must not
+    /// stop backups.
+    private var unwritableStrandedRuns: Set<BackupRun.ID> = []
+
+    /// The destination ids of the last successful `destinations()`, or `nil`
+    /// if none has succeeded.
+    private var listedDestinationIDs: Set<String>?
+
+    /// When the destination list was last asked for, successfully or not.
+    private var destinationsFetchedAt: Date?
 
     /// The last instant a backup was attempted per destination, in memory only.
     /// Reset across launches, which is acceptable: a stale attempt from before
@@ -104,6 +134,10 @@ public actor SchedulerRunner {
         }
     }
 
+    /// Whether Time Machine's record has been asked for yet, which is what
+    /// publishes `AgentState.backupRecordReadable`.
+    private var hasReadRecords = false
+
     /// Guards against actor reentrancy: an `await` inside `evaluate` could
     /// otherwise let a second `evaluate` interleave and double-start.
     private var isWorking = false
@@ -119,7 +153,9 @@ public actor SchedulerRunner {
         missedGrace: TimeInterval = 15 * 60,
         retryCooldown: TimeInterval = 15 * 60,
         maxRetryCooldown: TimeInterval = 12 * 60 * 60,
-        stallTimeout: TimeInterval = 2 * 60 * 60
+        stallTimeout: TimeInterval = 2 * 60 * 60,
+        closeConfirmation: TimeInterval = 30,
+        destinationListMaxAge: TimeInterval = 60
     ) {
         self.control = control
         self.configuration = configuration
@@ -132,6 +168,8 @@ public actor SchedulerRunner {
         self.retryCooldown = retryCooldown
         self.maxRetryCooldown = maxRetryCooldown
         self.stallTimeout = stallTimeout
+        self.closeConfirmation = closeConfirmation
+        self.destinationListMaxAge = destinationListMaxAge
     }
 
     // MARK: - The tick
@@ -143,6 +181,14 @@ public actor SchedulerRunner {
         isWorking = true
         defer { isWorking = false }
 
+        // These two come before the status read, so that no subprocess runs
+        // between the status and the start it permits: a backup that began in
+        // between would go unseen, and a second one would be requested.
+        if !hasReadRecords { _ = await readBackupRecords() }
+        if !dueSchedules(runs: (try? history.load()) ?? []).isEmpty {
+            await refreshDestinationList()
+        }
+
         // If activity cannot be read, do nothing this tick rather than act on a
         // guess — starting a second backup blindly is worse than a skipped tick.
         guard let activity = try? await control.activity() else { return }
@@ -150,6 +196,12 @@ public actor SchedulerRunner {
         await reconcileOpenRuns(activity: activity)
 
         let config = (try? configuration.load()) ?? Configuration()
+        let runs = (try? history.load()) ?? []
+        let lastRuns = HistoryStore.lastCompleted(in: runs)
+        let lastAttempts = HistoryStore.mostRecentAttempts(in: runs)
+        var due = scheduler.dueSchedules(now: now(), schedules: config.schedules, lastRuns: lastRuns)
+        let absent = absentDestinations(among: config.schedules)
+        due.removeAll { absent.contains($0.destinationID) }
 
         // A pause suppresses *scheduled* fires only, and only from here down:
         // the reconciliation above still runs, so pausing never strands an open
@@ -160,52 +212,31 @@ public actor SchedulerRunner {
             return
         }
 
-        let runs = (try? history.load()) ?? []
-        let lastRuns = HistoryStore.lastCompleted(in: runs)
-        let lastAttempts = HistoryStore.mostRecentAttempts(in: runs)
-        let due = scheduler.dueSchedules(now: now(), schedules: config.schedules, lastRuns: lastRuns)
+        // A destination still cooling down has no claim on the slot, so it is
+        // left out of the decision rather than winning it and then waiting.
+        let cooling = coolingDestinations(among: config.schedules, runs: runs)
 
         let decision = scheduler.decision(
             now: now(), schedules: config.schedules, lastRuns: lastRuns,
-            lastAttempts: lastAttempts, activity: activity)
+            lastAttempts: lastAttempts, excluding: cooling.union(absent), activity: activity)
         let winnerID: String? = {
             if case .start(let id) = decision { return id }
             return nil
         }()
+        let settling = isSettling
+        let actuallyStarting = settling ? nil : winnerID
 
-        // The tick's nominal winner is excluded from history's skip
-        // bookkeeping even if a cooldown defers it below: that deferral
-        // already has its own visible `.failed` record, and re-recording it
-        // every blocked tick would spam history for a destination that is
-        // merely backing off from its own recent failure, not one another
-        // destination is starving.
         recordSkipped(
-            due: due, excluding: winnerID, lastAttempts: lastAttempts, runs: runs)
+            due: due,
+            blockage: Blockage(
+                startingID: actuallyStarting, winnerID: winnerID,
+                isBusy: activity != .idle || settling,
+                holderID: openRun?.destinationID ?? heldStrandedRun(in: runs)?.destinationID
+                    ?? holder(activity) ?? actuallyStarting,
+                cooling: cooling),
+            heldDestinations: Set(runs.filter { isHeld($0.id) }.map(\.destinationID)),
+            lastAttempts: lastAttempts, runs: runs)
 
-        // Respect the retry cooldown so a destination that just failed is not
-        // restarted on the very next tick. A run awaiting close confirmation
-        // (spec 015 §4) also blocks every start this tick, not just its own
-        // destination's: Time Machine has one shared slot, and a tick that has
-        // declined to believe an idle sample must not act as though the slot
-        // is free on the strength of that same sample.
-        var actuallyStarting: String?
-        if let destinationID = winnerID, openRun?.awaitingCloseConfirmation != true {
-            if let last = lastAttempt[destinationID] {
-                let wait = cooldown(
-                    consecutiveFailures: Self.consecutiveFailures(for: destinationID, in: runs))
-                if now().timeIntervalSince(last) >= wait {
-                    actuallyStarting = destinationID
-                }
-            } else {
-                actuallyStarting = destinationID
-            }
-        }
-
-        // Unlike the history record above, the live waiting state does show a
-        // destination held back by its own cooldown — there is nothing
-        // spam-prone about a value that is simply recomputed every tick, and
-        // "waiting" should not go silent just because the cause is
-        // self-inflicted rather than another destination.
         updateWaiting(
             due: due, excluding: actuallyStarting, holderID: holder(activity),
             currentState: currentState)
@@ -217,19 +248,27 @@ public actor SchedulerRunner {
         await start(destinationID: destinationID, trigger: trigger)
     }
 
+    private func dueSchedules(
+        runs: [BackupRun]
+    ) -> [(destinationID: String, occurrence: Date, latestOccurrence: Date)] {
+        let config = (try? configuration.load()) ?? Configuration()
+        return scheduler.dueSchedules(
+            now: now(), schedules: config.schedules,
+            lastRuns: HistoryStore.lastCompleted(in: runs))
+    }
+
     /// Starts a backup at the user's explicit request, if nothing is running.
     public func backUpNow(destinationID: String) async {
         guard !isWorking else { return }
         isWorking = true
         defer { isWorking = false }
 
-        // Same reasoning as evaluate()'s actuallyStarting gate (spec 015 §4):
-        // a run awaiting close confirmation might still be genuinely live
-        // despite the idle sample below, and starting here would overwrite
-        // openRun and strand it — the identical hazard the confirmation
-        // exists to prevent, reached through this entry point instead.
-        guard let activity = try? await control.activity(), activity == .idle,
-            openRun?.awaitingCloseConfirmation != true
+        // A run still holds the slot even when the status reads idle: its backup
+        // may not have appeared yet, or its end may not be confirmed. Starting
+        // here over an open run would also overwrite `openRun` and strand its
+        // record. A stranded record no tick has judged yet holds it too.
+        guard !isSettling, !hasUnjudgedStrandedRecord(),
+            let activity = try? await control.activity(), activity == .idle
         else { return }
         await start(destinationID: destinationID, trigger: .manual)
     }
@@ -251,6 +290,67 @@ public actor SchedulerRunner {
             return scheduled
         }
         return pausedUntil
+    }
+
+    // MARK: - Settling
+
+    /// Whether a run is open, or a stranded one is held: seen non-live and
+    /// not yet judged by a tick.
+    public var isSettling: Bool {
+        openRun != nil || strandedNonLiveSince.keys.contains(where: isHeld)
+    }
+
+    private func isAwaitingJudgement(nonLiveSince: Date) -> Bool {
+        now().timeIntervalSince(nonLiveSince) < closeConfirmation
+    }
+
+    /// Whether a stranded record seen non-live still holds the slot. Its
+    /// wait elapsing is not enough: only a tick that judged it releases it,
+    /// by closing it or by failing to write the close.
+    private func isHeld(_ id: BackupRun.ID) -> Bool {
+        strandedNonLiveSince[id] != nil && !unwritableStrandedRuns.contains(id)
+    }
+
+    private func heldStrandedRun(in runs: [BackupRun]) -> BackupRun? {
+        runs.first { isHeld($0.id) }
+    }
+
+    /// Whether history holds a stranded record no tick has judged, counting
+    /// one no tick has looked at yet: `backUpNow` can arrive before the first
+    /// `evaluate`, between a live tick and the next, or after the wait has
+    /// elapsed but before a tick has closed it. Only a record whose closing
+    /// write failed does not block, and an unreadable history blocks nothing.
+    private func hasUnjudgedStrandedRecord() -> Bool {
+        let runs = (try? history.load()) ?? []
+        return runs.contains { run in
+            run.outcome == .running && run.id != openRun?.id
+                && !unwritableStrandedRuns.contains(run.id)
+        }
+    }
+
+    /// Whether a destination's own run has ended and still awaits judgement
+    /// at this scheduled time, so a skipped row's reason would not yet be
+    /// true (D16): a held stranded record, whose end is unknown, covers any
+    /// time; the open run covers only times after it was first seen non-live,
+    /// since it is dated as ending then and was running at earlier ones.
+    private func awaitsJudgement(
+        _ destinationID: String, at occurrence: Date, heldDestinations: Set<String>
+    ) -> Bool {
+        if heldDestinations.contains(destinationID) { return true }
+        guard let open = openRun, open.destinationID == destinationID,
+            let nonLiveSince = open.nonLiveSince
+        else { return false }
+        return occurrence > nonLiveSince
+    }
+
+    // MARK: - Stop
+
+    /// Records that the user asked Escapement to stop the running backup. A run
+    /// that was seen running and has since gone had already ended, so the
+    /// request is not what ended it.
+    public func noteStopRequested() {
+        if let open = openRun, open.observedRunning, open.nonLiveSince != nil { return }
+        openRun?.observedStopping = true
     }
 
     // MARK: - Pause
@@ -282,10 +382,15 @@ public actor SchedulerRunner {
     private func start(destinationID: String, trigger: BackupRun.Trigger) async {
         lastAttempt[destinationID] = now()
         let run = BackupRun(destinationID: destinationID, trigger: trigger, startedAt: now())
-        try? history.append(run)
-        openRun = OpenRun(
-            id: run.id, destinationID: destinationID, observedRunning: false,
-            observedStopping: false, awaitingCloseConfirmation: false)
+        // A run that could not be recorded is not tracked, so it cannot hold
+        // the slot. The backup is still requested: a broken history file must
+        // not stop backups.
+        do {
+            try history.append(run)
+            openRun = OpenRun(
+                id: run.id, destinationID: destinationID, observedRunning: false,
+                observedStopping: false)
+        } catch {}
 
         do {
             try await control.startBackup(destinationID: destinationID)
@@ -301,7 +406,7 @@ public actor SchedulerRunner {
         } catch {
             // A failure to launch the tool is final: close the run now rather
             // than leave it waiting for a backup that will never appear.
-            close(run: run, outcome: .failed(reason: String(describing: error)))
+            close(run: run, outcome: .failed(reason: String(describing: error)), finishedAt: now())
             openRun = nil
         }
     }
@@ -313,34 +418,46 @@ public actor SchedulerRunner {
     /// progress, and adopts a live backup Escapement did not itself start
     /// (spec 015).
     private func reconcileOpenRuns(activity: BackupActivity) async {
-        let runs = (try? history.load()) ?? []
+        let runs: [BackupRun]
+        do {
+            runs = try history.load()
+        } catch {
+            // No records to see, so none of them can hold the slot.
+            strandedNonLiveSince = [:]
+            unwritableStrandedRuns = []
+            reconcileWithoutHistory(activity: activity)
+            return
+        }
         let stillOpen = Set(runs.filter { $0.outcome == .running }.map(\.id))
+        if let open = openRun, !stillOpen.contains(open.id) { openRun = nil }
         progressSnapshots = progressSnapshots.filter { stillOpen.contains($0.key) }
         progressSince = progressSince.filter { stillOpen.contains($0.key) }
+        strandedNonLiveSince = strandedNonLiveSince.filter { stillOpen.contains($0.key) }
+        unwritableStrandedRuns.formIntersection(stillOpen)
+
+        // Read at most once in this pass, and only if some run is not live.
+        var records: BackupRecordReading?
 
         for run in runs where run.outcome == .running {
             guard isLive(activity, forDestination: run.destinationID) else {
-                // An adopted run is not closed on a single non-live sample: a
-                // status blip closing it early has no way to be re-opened and
-                // would mint a duplicate record instead (spec 015 §4). The
-                // first such poll only arms the confirmation; the record
-                // stays `.running` through it.
-                if run.trigger == .external, run.id == openRun?.id,
-                    openRun?.awaitingCloseConfirmation == false
-                {
-                    openRun?.awaitingCloseConfirmation = true
-                    continue
+                if run.id != openRun?.id {
+                    strandedNonLiveSince[run.id] = strandedNonLiveSince[run.id] ?? now()
+                } else if openRun?.nonLiveSince == nil {
+                    openRun?.nonLiveSince = now()
                 }
-                closeFinished(run: run)
+                let reading: BackupRecordReading
+                if let records {
+                    reading = records
+                } else {
+                    reading = await readBackupRecords()
+                    records = reading
+                }
+                closeFinished(run: run, records: reading)
                 continue
             }
-            if run.id == openRun?.id {
-                openRun?.observedRunning = true
-                openRun?.awaitingCloseConfirmation = false
-                if isStopping(activity, forDestination: run.destinationID) {
-                    openRun?.observedStopping = true
-                }
-            }
+            strandedNonLiveSince[run.id] = nil
+            unwritableStrandedRuns.remove(run.id)
+            if run.id == openRun?.id { observeLive(activity) }
 
             let snapshot = ProgressSnapshot(activity)
             if progressSnapshots[run.id] != snapshot {
@@ -367,45 +484,158 @@ public actor SchedulerRunner {
         adoptIfNeeded(activity: activity)
     }
 
+    /// Notes what a status that is live for the open run shows about it.
+    private func observeLive(_ activity: BackupActivity) {
+        guard let open = openRun else { return }
+        openRun?.observedRunning = true
+        openRun?.nonLiveSince = nil
+        if isStopping(activity, forDestination: open.destinationID) {
+            openRun?.observedStopping = true
+        }
+        if isAfterCopy(activity) { openRun?.observedAfterCopy = true }
+    }
+
+    private func isAfterCopy(_ activity: BackupActivity) -> Bool {
+        guard case .running(_, let phase, _) = activity else { return false }
+        return phase.isAfterCopy
+    }
+
+    /// Reads Time Machine's record, publishing whether it could be read so the
+    /// app can say what kind of result the user is getting. Only the agent can
+    /// know that: the grant belongs to its process.
+    private func readBackupRecords() async -> BackupRecordReading {
+        let reading = await control.backupRecords()
+        hasReadRecords = true
+        let readable = reading != .unreadable
+        if (try? state.load())?.backupRecordReadable != readable {
+            try? state.mutate { $0.setBackupRecordReadable(readable) }
+        }
+        return reading
+    }
+
+    /// The tick's reconciliation when the history cannot be read. There is no
+    /// record to judge or write, so the open run only holds the slot until it
+    /// has been non-live for `closeConfirmation`, and is then dropped.
+    private func reconcileWithoutHistory(activity: BackupActivity) {
+        guard let open = openRun else { return }
+        guard !isLive(activity, forDestination: open.destinationID) else {
+            observeLive(activity)
+            return
+        }
+        let since = open.nonLiveSince ?? now()
+        openRun?.nonLiveSince = since
+        if now().timeIntervalSince(since) >= closeConfirmation { openRun = nil }
+    }
+
     /// Adopts a live backup Escapement did not start as an ordinary history
     /// record (spec 015 §1). Conditions 1 and 3 are checked first since they
     /// are free; condition 2 re-reads history rather than trusting `runs`
     /// above, which is a snapshot taken before this method's loop closed
     /// whatever it closed — filtering that stale copy would refuse to adopt
     /// on exactly the tick a run closes and an external one is already live.
+    ///
+    /// Condition 2 looks only at the destination the status names (spec 020
+    /// D2a): it keeps a stranded record's own backup from being adopted a
+    /// second time, and a record of another destination cannot be that one.
     private func adoptIfNeeded(activity: BackupActivity) {
         guard case .running(let destinationID, _, _) = activity, let destinationID else { return }
         guard openRun == nil else { return }
-        let stillRunning = ((try? history.load()) ?? []).contains { $0.outcome == .running }
+        let stillRunning = ((try? history.load()) ?? []).contains {
+            $0.outcome == .running && $0.destinationID == destinationID
+        }
         guard !stillRunning else { return }
 
         let run = BackupRun(destinationID: destinationID, trigger: .external, startedAt: now())
-        try? history.append(run)
+        // Unrecorded, it is not adopted at all, and costs the destination no
+        // cooldown: Escapement did not ask for this backup. The next tick
+        // tries again.
+        do {
+            try history.append(run)
+        } catch {
+            return
+        }
         openRun = OpenRun(
             id: run.id, destinationID: destinationID, observedRunning: true,
-            observedStopping: false, awaitingCloseConfirmation: false)
+            observedStopping: false, observedAfterCopy: isAfterCopy(activity))
         lastAttempt[destinationID] = now()
     }
 
-    /// Closes a `.running` record whose backup is no longer live.
-    private func closeFinished(run: BackupRun) {
-        if run.id == openRun?.id {
-            let open = openRun!
-            if open.observedRunning {
-                close(run: run, outcome: open.observedStopping ? .cancelled : .completed)
-            } else if now().timeIntervalSince(run.startedAt) < startupGrace {
-                // Give a just-started backup time to appear before judging it.
-                return
-            } else {
-                close(run: run, outcome: .failed(reason: "backup did not start"))
-            }
-            openRun = nil
-        } else {
-            // A record stranded by a previous process. We cannot confirm it
-            // completed, so it is closed honestly as interrupted rather than
-            // left open forever.
-            close(run: run, outcome: .failed(reason: "interrupted"))
+    /// Closes a `.running` record whose backup is not live, if it can be
+    /// judged yet (spec 020 D11).
+    private func closeFinished(run: BackupRun, records: BackupRecordReading) {
+        var entry: DestinationRecord?
+        if case .readable(let entries) = records { entry = entries[run.destinationID] }
+        // A snapshot newer than the run is the only proof of completion.
+        let hasNewSnapshot = entry?.latestSnapshot.map { $0 > run.startedAt } ?? false
+
+        guard let open = openRun, open.id == run.id else {
+            closeStranded(run: run, snapshot: hasNewSnapshot ? entry?.latestSnapshot : nil)
+            return
         }
+
+        // Dated to when the backup was first seen gone, not to when it is judged.
+        let finishedAt = open.nonLiveSince ?? now()
+        if hasNewSnapshot {
+            close(run: run, outcome: .completed, finishedAt: finishedAt)
+        } else {
+            guard let outcome = outcomeWithoutSnapshot(of: open, run: run, entry: entry)
+            else { return }
+            close(run: run, outcome: outcome, finishedAt: finishedAt)
+            // An unconfirmed run is retried after the cooldown, counted from
+            // when it was judged rather than from when it started.
+            if outcome == .unconfirmed { lastAttempt[run.destinationID] = now() }
+        }
+        openRun = nil
+    }
+
+    /// Closes a record stranded by a previous process, which left no
+    /// observations to judge it by. A newer snapshot completes it at once, and
+    /// dates it, since its end was not seen. Without one it waits, because the
+    /// snapshot date can reach the record after the status reads idle, and is
+    /// then closed honestly as interrupted rather than left open forever.
+    private func closeStranded(run: BackupRun, snapshot: Date?) {
+        let written: Bool
+        if let snapshot {
+            written = close(run: run, outcome: .completed, finishedAt: min(snapshot, now()))
+        } else {
+            let since = strandedNonLiveSince[run.id] ?? now()
+            guard !isAwaitingJudgement(nonLiveSince: since) else { return }
+            written = close(
+                run: run, outcome: .failed(reason: "interrupted"), finishedAt: since)
+        }
+        if written {
+            strandedNonLiveSince[run.id] = nil
+        } else {
+            unwritableStrandedRuns.insert(run.id)
+        }
+    }
+
+    /// The outcome of the open run when nothing proves it completed, or `nil`
+    /// while it is too soon to say.
+    private func outcomeWithoutSnapshot(
+        of open: OpenRun, run: BackupRun, entry: DestinationRecord?
+    ) -> BackupRun.Outcome? {
+        guard let nonLiveSince = open.nonLiveSince,
+            now().timeIntervalSince(nonLiveSince) >= closeConfirmation
+        else { return nil }
+
+        if open.observedStopping { return .cancelled }
+        if !open.observedRunning {
+            // Give a just-started backup time to appear before judging it.
+            if now().timeIntervalSince(run.startedAt) < startupGrace { return nil }
+            return .failed(reason: "backup did not start")
+        }
+        // With the entry in hand, its silence is evidence. Not for an external
+        // run, whose `startedAt` is when it was first seen and may be later
+        // than the snapshot it did produce.
+        if let entry, run.trigger != .external {
+            var reason = "no backup was recorded"
+            if let result = entry.result, result != 0 {
+                reason += " (Time Machine result \(result))"
+            }
+            return .failed(reason: reason)
+        }
+        return open.observedAfterCopy ? .completed : .unconfirmed
     }
 
     /// A run that is live but has reported no change — same phase, same
@@ -414,17 +644,24 @@ public actor SchedulerRunner {
     /// resumes rather than restarting from zero.
     private func stall(run: BackupRun) async {
         try? await control.stopBackup()
-        close(run: run, outcome: .failed(reason: "stalled"))
+        close(run: run, outcome: .failed(reason: "stalled"), finishedAt: now())
         if run.id == openRun?.id { openRun = nil }
     }
 
-    private func close(run: BackupRun, outcome: BackupRun.Outcome) {
+    /// Writes the run's outcome, returning whether history took it.
+    @discardableResult
+    private func close(run: BackupRun, outcome: BackupRun.Outcome, finishedAt: Date) -> Bool {
         var closed = run
-        closed.finishedAt = now()
+        closed.finishedAt = finishedAt
         closed.outcome = outcome
-        try? history.update(closed)
         progressSnapshots[run.id] = nil
         progressSince[run.id] = nil
+        do {
+            try history.update(closed)
+            return true
+        } catch {
+            return false
+        }
     }
 
     private func isLive(_ activity: BackupActivity, forDestination id: String) -> Bool {
@@ -465,9 +702,9 @@ public actor SchedulerRunner {
         return min(retryCooldown * pow(2, Double(failures - 1)), maxRetryCooldown)
     }
 
-    /// How many attempts on this destination, most recent first, ended in
-    /// something other than `.completed` before the streak was broken by one
-    /// that did. A `.skipped` occurrence was not an attempt and does not
+    /// How many attempts on this destination, most recent first, failed or
+    /// were cancelled before the streak was broken by one that completed or
+    /// ended unconfirmed. A `.skipped` occurrence was not an attempt and does not
     /// break or extend the streak.
     private static func consecutiveFailures(for destinationID: String, in runs: [BackupRun]) -> Int
     {
@@ -476,7 +713,7 @@ public actor SchedulerRunner {
         var count = 0
         for run in relevant {
             switch run.outcome {
-            case .completed: return count
+            case .completed, .unconfirmed: return count
             case .failed, .cancelled: count += 1
             case .running, .skipped: continue
             }
@@ -484,21 +721,84 @@ public actor SchedulerRunner {
         return count
     }
 
+    /// The scheduled destinations still waiting out a retry cooldown.
+    private func coolingDestinations(
+        among schedules: [DestinationSchedule], runs: [BackupRun]
+    ) -> Set<String> {
+        Set(
+            schedules.map(\.destinationID).filter { destinationID in
+                guard let last = lastAttempt[destinationID] else { return false }
+                let wait = cooldown(
+                    consecutiveFailures: Self.consecutiveFailures(for: destinationID, in: runs))
+                return now().timeIntervalSince(last) < wait
+            })
+    }
+
+    // MARK: - Removed destinations
+
+    /// Fetches the destination list if it has not been asked for within
+    /// `destinationListMaxAge`. A failed fetch keeps the previous list.
+    private func refreshDestinationList() async {
+        if let last = destinationsFetchedAt,
+            now().timeIntervalSince(last) <= destinationListMaxAge
+        {
+            return
+        }
+        destinationsFetchedAt = now()
+        guard let destinations = try? await control.destinations() else { return }
+        listedDestinationIDs = Set(destinations.map(\.id))
+    }
+
+    /// The scheduled destinations Time Machine no longer lists. Nothing is
+    /// absent until a fetch has succeeded.
+    private func absentDestinations(among schedules: [DestinationSchedule]) -> Set<String> {
+        guard let listedDestinationIDs else { return [] }
+        return Set(schedules.map(\.destinationID)).subtracting(listedDestinationIDs)
+    }
+
     // MARK: - Skipped occurrences
 
+    /// Why this tick's due destinations are not starting.
+    private struct Blockage {
+        let startingID: String?
+        let winnerID: String?
+        let isBusy: Bool
+        let holderID: String?
+        let cooling: Set<String>
+
+        /// The reason stored on, and shown for, a skipped row.
+        func reason(for destinationID: String, in runs: [BackupRun]) -> String {
+            let taken = winnerID != nil && winnerID != destinationID
+            if isBusy || taken {
+                return holderID == destinationID
+                    ? "the previous backup was still running"
+                    : "waiting for another destination's backup"
+            }
+            let newestAttempt = runs
+                .filter {
+                    if case .skipped = $0.outcome { return false }
+                    return $0.destinationID == destinationID
+                }
+                .max { $0.startedAt < $1.startedAt }
+            if cooling.contains(destinationID), case .failed = newestAttempt?.outcome {
+                return "waiting to retry after a failure"
+            }
+            return "waiting to retry"
+        }
+    }
+
     /// Records one `.skipped` entry for every due destination this tick did
-    /// not start, deduplicated per occurrence so a schedule blocked across
-    /// many ticks yields one entry per missed backup, not one per poll.
+    /// not start, for its newest scheduled time, so each missed time yields one
+    /// entry however many ticks it stays blocked.
     ///
-    /// A destination already covered by `lastAttempts` at or after its due
-    /// occurrence is excluded even when it is not this tick's winner: that
-    /// covers a run still open and awaiting confirmation, and a run this same
-    /// tick's reconciliation just closed (completed, failed, or stalled) —
-    /// both were genuinely attempted, not skipped, and already have their own
-    /// record of what happened.
+    /// A destination with a run started at or after that time was attempted,
+    /// not skipped, and already has its own record of what happened. One whose
+    /// own run awaits judgement for that time gets its row, if any, once that
+    /// is decided.
     private func recordSkipped(
-        due: [(destinationID: String, occurrence: Date)],
-        excluding winnerID: String?,
+        due: [(destinationID: String, occurrence: Date, latestOccurrence: Date)],
+        blockage: Blockage,
+        heldDestinations: Set<String>,
         lastAttempts: [String: Date],
         runs: [BackupRun]
     ) {
@@ -507,13 +807,17 @@ public actor SchedulerRunner {
                 guard case .skipped = run.outcome else { return nil }
                 return skipKey(destinationID: run.destinationID, occurrence: run.startedAt)
             })
-        for (destinationID, occurrence) in due where destinationID != winnerID {
-            if let attempted = lastAttempts[destinationID], attempted >= occurrence { continue }
-            let key = skipKey(destinationID: destinationID, occurrence: occurrence)
+        for (destinationID, _, latest) in due where destinationID != blockage.startingID {
+            if awaitsJudgement(destinationID, at: latest, heldDestinations: heldDestinations) {
+                continue
+            }
+            if let attempted = lastAttempts[destinationID], attempted >= latest { continue }
+            let key = skipKey(destinationID: destinationID, occurrence: latest)
             guard !alreadyRecorded.contains(key) else { continue }
             let run = BackupRun(
-                destinationID: destinationID, trigger: .scheduled, startedAt: occurrence,
-                finishedAt: now(), outcome: .skipped(reason: nil))
+                destinationID: destinationID, trigger: .scheduled, startedAt: latest,
+                finishedAt: now(),
+                outcome: .skipped(reason: blockage.reason(for: destinationID, in: runs)))
             try? history.append(run)
         }
     }
@@ -525,15 +829,13 @@ public actor SchedulerRunner {
     // MARK: - Waiting state
 
     /// Publishes why a due backup could not start, for the GUI and the menu
-    /// bar extra, and clears it the instant one does. Unlike `recordSkipped`,
-    /// this excludes only what is actually starting this tick — a
-    /// destination held back by its own retry cooldown still shows as
-    /// blocked here, because there is no history to spam and the UI should
-    /// not go silent just because the cause is self-inflicted. `since` is
-    /// carried forward across ticks rather than reset, so the UI can show how
+    /// bar extra, and clears it the instant one does. A destination held back
+    /// by its own retry cooldown shows as blocked too: the UI should not go
+    /// silent just because the cause is self-inflicted. `since` is carried
+    /// forward across ticks rather than reset, so the UI can show how
     /// long the block has lasted.
     private func updateWaiting(
-        due: [(destinationID: String, occurrence: Date)],
+        due: [(destinationID: String, occurrence: Date, latestOccurrence: Date)],
         excluding startingID: String?,
         holderID: String?,
         currentState: AgentState

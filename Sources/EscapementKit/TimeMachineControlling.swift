@@ -19,6 +19,9 @@ public protocol TimeMachineControlling: Sendable {
     /// What backupd is doing right now.
     func activity() async throws -> BackupActivity
 
+    /// Time Machine's own per-destination entries. Never throws.
+    func backupRecords() async -> BackupRecordReading
+
     /// Requests a backup to the given destination.
     ///
     /// - Important: Returning without throwing means only that the *request*
@@ -32,6 +35,26 @@ public protocol TimeMachineControlling: Sendable {
     /// this dispatches a request; the transition is observed via `activity()`
     /// and may sit in `.stopping` for some time.
     func stopBackup() async throws
+}
+
+/// What a read of Time Machine's preferences file yielded.
+public enum BackupRecordReading: Hashable, Sendable {
+    case unreadable
+    /// Keyed by destination id.
+    case readable([String: DestinationRecord])
+}
+
+/// One destination's entry in Time Machine's preferences file.
+public struct DestinationRecord: Hashable, Sendable {
+    /// The newest snapshot date.
+    public let latestSnapshot: Date?
+    /// Time Machine's `RESULT` code.
+    public let result: Int?
+
+    public init(latestSnapshot: Date?, result: Int?) {
+        self.latestSnapshot = latestSnapshot
+        self.result = result
+    }
 }
 
 /// A control error that may have taken effect despite failing.

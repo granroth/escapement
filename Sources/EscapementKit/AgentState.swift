@@ -61,6 +61,10 @@ public struct AgentState: Codable, Hashable, Sendable {
     /// pause. `nil` means no agent has reported either way.
     public private(set) var menuBarIconSuppressed: Bool?
 
+    /// Whether the agent can read Time Machine's own record. Optional so a
+    /// `state.json` without the key decodes; `nil` means no agent has said.
+    public private(set) var backupRecordReadable: Bool?
+
     public init(pausedUntil: Date? = nil, waiting: Waiting? = nil) {
         self.pausedUntil = pausedUntil
         self.waiting = waiting
@@ -95,6 +99,10 @@ public struct AgentState: Codable, Hashable, Sendable {
 
     public mutating func setMenuBarIconSuppressed(_ suppressed: Bool) {
         menuBarIconSuppressed = suppressed
+    }
+
+    public mutating func setBackupRecordReadable(_ readable: Bool) {
+        backupRecordReadable = readable
     }
 
     public mutating func setWaiting(_ waiting: Waiting?) {

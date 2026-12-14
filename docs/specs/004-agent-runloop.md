@@ -1,6 +1,6 @@
 # Spec 004 — The scheduler run loop
 
-Status: implemented
+Status: implemented; amended by spec 020 (see the notes marked "Amended")
 
 ## Purpose
 
@@ -43,6 +43,11 @@ particular timer API and testable by calling `evaluate()` directly.
    evaluations can close it out.
 5. Always compute `nextWakeUp` for the caller to re-arm the timer.
 
+**Amended by spec 020.** Step 3 chooses among the destinations that may
+start now: enabled, due, listed by Time Machine, and not in retry cooldown.
+Step 4 is not reached while a run is open, which includes the two minutes
+after a start during which `tmutil status` may still read idle.
+
 Determining the trigger: a start whose due occurrence is older than a small
 grace period (the machine was plainly asleep for it) is `.missed`; otherwise
 `.scheduled`. `backUpNow` records `.manual`.
@@ -55,6 +60,9 @@ an unreachable disk. A manual `backUpNow` bypasses the cooldown. The cooldown
 is in memory only; a stale attempt from before a restart should not suppress a
 fresh one. (Exponential backoff is a reasonable later refinement; a flat
 cooldown is enough to be safe.)
+
+**Amended by spec 020.** A destination in cooldown no longer holds the slot:
+the next eligible destination starts instead.
 
 **Actor reentrancy.** An `await` inside `evaluate` would otherwise let a second
 `evaluate` interleave at the suspension point and double-start. A busy flag
@@ -77,6 +85,18 @@ the runner infers outcomes by watching `activity()` across ticks:
 - A record open across a launch (the app or agent was killed mid-backup) is
   closed on the next evaluation using the same rules, so a crash cannot strand a
   run in `.running` forever.
+
+**Amended by spec 020.** The rules above for closing a run are replaced by
+spec 020 D9 to D13. A run is `.completed` only on evidence: a new snapshot in
+Time Machine's own record when the agent can read it, or a phase after copying
+having been observed when it cannot. Without either, the run is recorded
+`.unconfirmed` ("Ended, not confirmed") and retried once. Unless a snapshot
+proves it finished, a run is closed only after 30 seconds without a live
+status. That includes a run stranded by a restart, and nothing starts while
+one waits. The agent keeps its 5-second poll for as long as a run is open or
+waiting. A closed run's `finishedAt` is when its backup ended, not when the
+agent judged it.
+`tmutil latestbackup` is not used.
 
 ## Concurrency and the shared files
 

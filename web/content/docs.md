@@ -38,14 +38,31 @@ which needs Full Disk Access.
 
 ## Full Disk Access (optional)
 
-Escapement works without it. It buys one thing: reading Time Machine's
-preferences to confirm whether Apple's scheduler is switched on.
+Escapement works without it. Access lets Escapement read Time Machine's
+preferences, and that buys two things.
 
-Escapement asks once, on first run, and only after that read has already failed.
-Decline and it won't ask again. To grant it later, add Escapement under
-**System Settings › Privacy & Security › Full Disk Access**.
+The first is the warning about Apple's scheduler: Escapement can confirm
+whether it is switched on.
 
-Everything else goes through `tmutil`, which needs no special access.
+The second is an exact result for every backup. Time Machine records each
+snapshot it finishes. With access, a backup is "Completed" when that record
+shows a new snapshot, and "Failed: no backup was recorded" when it doesn't.
+Without access, Escapement goes by what it watched: a backup that reached the
+clean-up steps after copying is "Completed", and one that stopped before them
+is "Ended, not confirmed". An unconfirmed backup produces no failure
+notification. Escapement runs it once more 15 minutes later, and if that one
+is unconfirmed too, the schedule moves on to its next time.
+
+Settings shows which kind of result you are getting: "Backup results come
+from Time Machine's own record." or "Backup results are estimated."
+
+Escapement asks once, on first run, and only after the read for the scheduler
+warning has already failed. Decline and it won't ask again. To grant it later,
+add Escapement under **System Settings › Privacy & Security › Full Disk
+Access**.
+
+Starting, stopping and watching a backup all go through `tmutil`, which needs
+no special access.
 
 ## The background agent
 
@@ -163,12 +180,21 @@ off like the failure notification does.
 
 Time Machine only runs one backup at a time, for the whole system, not per
 destination. If a backup is still running when another destination comes due,
-that destination waits, and the wait isn't silent: it's recorded once as a
-skipped run, and the menu bar shows what's holding the slot and since when.
+that destination waits, and the wait isn't silent. Every scheduled time that
+passes while it waits gets a "Skipped" entry in the Activity Log with the
+reason, such as "waiting for another destination's backup", and the menu bar
+shows what's holding the slot and since when. Times that pass while your Mac
+is asleep or Escapement is paused get no entry.
 
 When the slot frees, whichever destination has waited longest goes next, not
 whichever is most overdue. That way one destination that's badly behind can't
-keep cutting in line ahead of the one it just made wait.
+keep cutting in line ahead of the one it just made wait. A destination that is
+waiting out a retry delay after a failure doesn't hold the slot: the others
+run on time.
+
+A schedule whose destination has been removed from Time Machine never runs.
+The app lists it as "Removed destination" with the status "No longer in Time
+Machine", and the only thing you can do with it is remove the schedule.
 
 A backup that's genuinely stuck — no change in phase, bytes copied, or files
 copied, for two hours — gets stopped so the waiting destination can go. Time

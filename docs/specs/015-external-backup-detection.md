@@ -1,6 +1,6 @@
 # Spec 015 — Recognising backups Escapement did not start
 
-Status: implemented
+Status: implemented; §1, §3, §4 and Out of scope amended by spec 020
 
 ## Problem
 
@@ -57,6 +57,13 @@ finished closing out whatever was open, adopt when all of:
 1. activity is `.running(destinationID: D, …)` with `D` non-nil;
 2. no record in history remains `.running` after reconciliation;
 3. the in-memory `openRun` (`:55`) is nil.
+
+**Amended by spec 020 (D2, D2a).** Condition 2 is narrower: no record *for
+destination `D`* remains `.running`. A `.running` record of another
+destination, left by a restart and waiting to be judged, no longer blocks
+adoption. The record is also adopted only if appending it to history
+succeeded; when the append fails nothing is tracked and the next tick tries
+again.
 
 **Condition 2 must be read from disk again, not from `runs`.** The array bound
 at `:279` is a snapshot taken *before* the loop. `closeFinished` and `stall`
@@ -171,6 +178,22 @@ backupd to have started something else in the gap between this tick's activity
 read and its own `startbackup`.
 
 ## 4. Outcome
+
+**Amended by spec 020 (D2, D8 to D13).** Three statements in this section no
+longer hold.
+
+- An adopted run does not close `.completed` merely because its activity no
+  longer names it. `.completed` needs a new snapshot in Time Machine's record
+  or an observed phase after copying, and an adopted run with neither is
+  `.unconfirmed`.
+- The confirmation is 30 seconds without a live status, not two consecutive
+  polls, and it applies to every trigger, not only to `.external`. A new
+  snapshot closes a run without waiting for it.
+- Any open run holds the slot, not only one awaiting confirmation, so a start
+  can no longer overwrite `openRun`.
+
+`observedStopping` and `.cancelled` are unchanged, and Escapement's own Stop
+now sets `observedStopping` directly.
 
 The existing inference in `closeFinished` is reused unchanged, with
 `observedRunning` seeded `true` at adoption.
@@ -479,6 +502,8 @@ Neither is worked around. The candidates, and why not:
 - `/Library/Preferences/com.apple.TimeMachine.plist` carries completion dates but
   needs Full Disk Access, which `ARCHITECTURE.md:98-105` declines to require —
   Escapement keeps its own history precisely so it does not depend on Apple's.
+  (Spec 020 D10 reads this file, when access exists, to judge a run the agent
+  watched. It still reconstructs nothing the agent did not witness.)
 - The unified log (`com.apple.TimeMachine`) does retain enough to reconstruct
   backups that ran while the agent was down, but `log show` is expensive to run,
   its message strings are undocumented and shift between releases, and much of
@@ -503,6 +528,11 @@ backup history and must not present itself as one.
   rides the deferral path the retry cooldown already owns (`:173-184`).
 - Reconstructing backups from any source other than live observation (§10).
 - Identifying which process or person started an external backup (§7).
+- **Amended by spec 020 (D11, rule S1).** A stranded run whose destination shows a new
+  snapshot in Time Machine's record is closed `.completed`, with the snapshot
+  date as its finish time. Without one it is filed "interrupted" only after
+  30 seconds without a live status, and nothing starts in that time. The rest
+  of the next item stands.
 - Changing how a run stranded across an agent restart is closed. Such a run is
   still filed `.failed(reason: "interrupted")` (`:317-322`) because `openRun`
   does not survive a restart, and that now applies to adopted runs too: an
@@ -516,6 +546,8 @@ backup history and must not present itself as one.
 - Escapement stopping, pausing, or otherwise acting *unbidden* on a backup it
   did not start (§6). The user's own Stop is unrestricted and unchanged, also
   §6.
+- **Amended by spec 020 (D9).** The next item is reversed: the confirmation
+  now covers every trigger.
 - Changing how Escapement's own scheduled and manual runs are closed. §4's
   two-consecutive-poll confirmation is scoped to `.external` runs; the identical
   single-poll exposure on the other triggers is older than this feature, has no
